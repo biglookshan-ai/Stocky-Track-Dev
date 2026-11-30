@@ -3,7 +3,7 @@
 client_id = "e4f7da745f13dc1173be680ee853a525"
 name = "Stock Track CGP"
 handle = "stock-track-cgp"
-application_url = "https://stocky-track-dev-production.up.railway.app"
+application_url = "https://stock-track-cgp-hyizeqfa.cloud.sealos.io"
 embedded = true
 
 [webhooks]

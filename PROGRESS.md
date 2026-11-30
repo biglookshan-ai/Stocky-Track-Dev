@@ -6,6 +6,7 @@
 - **分类**: Shopify App
 
 ## 🔨 进行中
+- **2026-11-30 Stock Track Sealos 功能重建进行中**：用户不能续费 Railway，明确接受先恢复功能。Railway 原数据库卷约660MB仍保留，因无运行部署无法导出；新建 Sealos 独立 `stock-track-db`（PostgreSQL16、0.25核/512Mi、2Gi卷）和 `stock-track`（0.25核/512Mi、1Gi附件卷），未导入旧调整单或旧Stocky自动导入CSV。132项现有测试通过；21项迁移完成；HTTPS健康检查通过。入口 `https://stock-track-cgp-hyizeqfa.cloud.sealos.io`，用户明确批准后，Shopify `stock-track-sealos-20261130` 已发布；后台已打开、取得授权，23种Webhook注册成功且无缺失权限，已收到并处理实时事件；商品全量同步完成（8,281款式），调整单0；手动调整表单、仓库/原因选择和SmallRig商品搜索已实测，无实际扣库存。已保存同步后本机数据库备份。未写Shopify库存，旧历史/员工自定义名称/附件未恢复。部署私密材料在本聊天 `work/stock-track-recovery`。
 - 日常使用中观察（2026-08-11 起）；Lark 群通知、手动调整、撤销单已在真实业务里跑通
 - 仍待抽查：订单生命周期各事件（Purchased / Order Edited / Order fulfilled / 取消释放 / 退货入库 / Purchase order received）在商品详情销售面板的呈现
 
