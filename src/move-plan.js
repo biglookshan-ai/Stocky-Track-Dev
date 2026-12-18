@@ -44,13 +44,15 @@ function recipeMap(parts, ordered) {
   }
   return map;
 }
-export function planMove(event, order, audit) {
+function describeMove(event, order, audit) {
   const r = baseReceipt(event);
   const fail = (reason) => issue(r, reason);
   const active = audit.filter((a) => a.event === r.eventId);
   const moved = active.filter((a) => a.state === 'available');
   const from = moved.find((a) => a.delta > 0)?.loc,
     to = moved.find((a) => a.delta < 0)?.loc;
+  r.from = from;
+  r.to = to;
   if (from && to) r.route = warehouse(from) + ' → ' + warehouse(to);
   if (!from || !to || from === to || ![UK, CN].includes(from) || ![UK, CN].includes(to))
     fail('调仓仓库不完整或不属于 UK 与 CN');
@@ -168,11 +170,11 @@ export function planMove(event, order, audit) {
   if (active.some((a) => !seen.has(a.item)) || !seen.size) fail('调仓流水与订单商品不匹配');
   // Check the independent order timeline as well as the two-sided ledger.
   const events = order.events.nodes.filter((x) => x.action === 'fulfillment_order_moved');
-  const timeline = events.find((x) => Math.abs(+new Date(x.createdAt) - new Date(r.at)) <= 2000)
-    ?.arguments?.[0];
+  const matches = events.filter((x) => Math.abs(ms(x.createdAt) - ms(r.at)) <= 2000);
+  const timeline = matches[0]?.arguments?.[0];
   const items = r.lines.filter((x) => !x.part && x.moved);
   if (
-    events.length !== 1 ||
+    matches.length !== 1 ||
     !timeline ||
     'gid://shopify/Location/' + timeline.origin_location_id !== from ||
     'gid://shopify/Location/' + timeline.destination_location_id !== to ||
@@ -204,36 +206,41 @@ export function planMove(event, order, audit) {
   )
     fail('订单已变更、取消或已开始履约');
   if (
-    from !== UK ||
-    to !== CN ||
-    audit.some((a) => a.reason === 'fulfillment_location_changed' && a.event !== r.eventId)
+    audit.some((a) => !['purchase', 'fulfillment_location_changed'].includes(a.reason) && a.app !== legacyApp)
   )
-    fail('反向或多次调仓，需核对历次组件调整');
-  if (audit.some((a) => a.event !== r.eventId && a.reason !== 'purchase' && a.app !== legacyApp))
     fail('本单还有其他库存操作');
-  for (const part of parts) {
-    const parent = r.lines.find((x) => x.no === part.parent);
+  // The initial location comes from both the parent's commitment and the
+  // component debit. Never assume that the first warehouse was London.
+  for (const parent of r.lines.filter((x) => !x.part && r.lines.some((p) => p.parent === x.no))) {
     const purchase = purchased.filter((x) => x.item === parent.item);
+    const origin = purchase[0]?.loc;
     if (
+      ![UK, CN].includes(origin) ||
       purchase.length !== 2 ||
       !['available', 'committed'].every((state) =>
         purchase.some(
           (x) =>
             x.state === state &&
-            x.loc === UK &&
+            x.loc === origin &&
+            x.event === purchase[0].event &&
+            x.variant === parent.variantId &&
             x.attribution === 'shopifyql' &&
+            +new Date(x.at) < +new Date(r.at) &&
             x.delta === (state === 'available' ? -parent.qty : parent.qty),
         ),
       )
     )
       fail('套装原始订单占用不匹配');
+    parent.origin = origin;
   }
   if (debits.some((a) => !seenParts.has(a.variant))) fail('发现清单以外的套装组件流水');
   for (const part of r.lines.filter((x) => x.part)) {
     const rows = debits.filter((a) => a.variant === part.variantId);
+    const origin = r.lines.find((x) => x.no === part.parent)?.origin;
     if (
       !positive(part.qty) ||
       rows.length !== 2 ||
+      !rows[0]?.item ||
       !['available', 'on_hand'].every((state) =>
         rows.some(
           (a) =>
@@ -241,14 +248,146 @@ export function planMove(event, order, audit) {
             a.delta === -part.qty &&
             a.reason === 'correction' &&
             a.attribution === 'shopifyql' &&
-            a.loc === UK &&
+            a.loc === origin &&
+            a.item === rows[0].item &&
+            a.event === rows[0].event &&
             +new Date(a.at) < +new Date(r.at) &&
             +new Date(a.at) >= +new Date(order.createdAt),
         ),
       )
     )
-      fail('未确认 Bundles.app 在 UK 的原始组件扣减');
+      fail('未确认 Bundles.app 在原发货仓的组件扣减');
     part.item = rows[0]?.item;
+  }
+  return r;
+}
+
+const ms = (at) => +new Date(at);
+const movedParts = (r) => r.lines.filter((x) => x.part && x.moved);
+const legsFor = (r, part) => [
+  [r.from, part.moved],
+  [r.to, -part.moved],
+];
+
+// Reconstruct each earlier move from the Shopify ledger and timeline, then
+// compare it with the saved receipt, adjustment details and confirmed legs.
+function confirmedMove(step, saved, nextAt) {
+  const receipt = saved.receipt;
+  if (
+    step.issues.length ||
+    saved.state !== 'complete' ||
+    !saved.finished_at ||
+    receipt.issues?.length !== 0 ||
+    receipt.eventId !== step.eventId ||
+    receipt.orderName !== step.orderName ||
+    receipt.route !== step.route ||
+    ms(receipt.at) !== ms(step.at) ||
+    receipt.lines.length !== step.lines.length ||
+    !step.lines.every((line, i) => {
+      const old = receipt.lines[i];
+      return (
+        old.no === line.no &&
+        old.variantId === line.variantId &&
+        old.qty === line.qty &&
+        old.moved === line.moved &&
+        old.sku === line.sku &&
+        old.parent === line.parent &&
+        (!line.moved || old.item === line.item)
+      );
+    })
+  )
+    return false;
+  const parts = movedParts(step);
+  if (!parts.length) return !saved.adjustment_id && !receipt.adjustments.length;
+  if (
+    !saved.adjustment_id ||
+    saved.status !== 'applied' ||
+    !/^gid:\/\/shopify\/InventoryAdjustmentGroup\/\d+$/.test(saved.shopify_group_gid) ||
+    receipt.adjustments.length !== 1 ||
+    receipt.adjustments[0] !== saved.display_number ||
+    !(ms(saved.applied_at) >= ms(step.at) && ms(saved.applied_at) < ms(nextAt)) ||
+    saved.legs.length !== parts.length * 2
+  )
+    return false;
+  return parts.every((part) => {
+    const old = receipt.lines.find((x) => x.no === part.no);
+    return (
+      old.moves.length === 2 &&
+      legsFor(step, part).every(([loc, delta]) => {
+        const leg = saved.legs.find((x) => x.loc === loc && x.item === part.item);
+        return (
+          leg?.confirmed &&
+          leg.delta === delta &&
+          Number.isInteger(leg.before) &&
+          leg.before + delta === leg.after &&
+          old.moves.some((x) => x.location === code(loc) && x.delta === delta && x.after === leg.after)
+        );
+      })
+    );
+  });
+}
+
+export function planMove(event, order, audit, history = []) {
+  const r = describeMove(event, order, audit);
+  if (r.issues.length) return r;
+  const transfers = audit.filter((a) => a.reason === 'fulfillment_location_changed');
+  const groups = new Map(transfers.map((a) => [a.event, a.at]));
+  const timeline = order.events.nodes.filter((e) => e.action === 'fulfillment_order_moved');
+  r.sequence = [...groups.values()].filter((at) => ms(at) <= ms(r.at)).length;
+  if (!movedParts(r).length) return r; // Shopify handles these rows in either direction.
+  if (event.bidirectional !== true && (groups.size !== 1 || r.from !== UK))
+    issue(r, '双向功能启用前的调仓，仅核对原记录');
+  if (
+    order.events.nodes.length >= 50 ||
+    timeline.length !== groups.size ||
+    timeline.some(
+      (e) => [...groups.values()].filter((at) => Math.abs(ms(at) - ms(e.createdAt)) <= 2000).length !== 1,
+    ) ||
+    groups.size !== history.length + 1 ||
+    ms(groups.get(r.eventId)) !== ms(r.at) ||
+    history.some(
+      (h, i) =>
+        ms(groups.get(h.id)) !== ms(h.occurred_at) ||
+        !(ms(h.occurred_at) < ms(history[i + 1]?.occurred_at ?? r.at)),
+    ) ||
+    new Set([...history.map((h) => h.id), r.eventId]).size !== groups.size
+  ) {
+    const changedAgain = timeline.some((e) => ms(e.createdAt) > ms(r.at) + 2000);
+    issue(
+      r,
+      changedAgain
+        ? '本次处理完成前已再次改仓，请核对最终仓库和组件流水'
+        : '调仓时间线或历次记录不完整，请核对两仓流水',
+    );
+    return r;
+  }
+  const kits = r.lines.filter((l) => l.origin);
+  const inUK = new Map(kits.map((p) => [p.item, p.origin === UK ? p.qty : 0]));
+  const appliedGroups = new Set();
+  for (let i = 0; i <= history.length; i++) {
+    const h = history[i];
+    const step = h ? describeMove({ ...event, id: h.id, occurred_at: h.occurred_at }, order, audit) : r;
+    if (
+      h &&
+      (!confirmedMove(step, h, history[i + 1]?.occurred_at ?? r.at) ||
+        (h.adjustment_id && appliedGroups.has(h.shopify_group_gid)))
+    ) {
+      issue(r, '历史调仓 #' + h.id + ' 的处理结果或两仓补调未核实');
+      return r;
+    }
+    if (h?.adjustment_id) {
+      appliedGroups.add(h.shopify_group_gid);
+      r.previousAdjustment = h.display_number;
+    }
+    // Validate per-kit balances, including partial moves. A receipt for a
+    // different SKU cannot authorise a return or release extra components.
+    for (const kit of kits) {
+      const n = step.lines.find((x) => x.item === kit.item && !x.part).moved;
+      const remaining = inUK.get(kit.item) + (step.from === UK ? -n : n);
+      if (!Number.isSafeInteger(remaining) || remaining < 0 || remaining > kit.qty)
+        issue(r, '本次调仓数量超出该套装在原仓的占用数量');
+      inUK.set(kit.item, remaining);
+    }
   }
   return r;
 }
@@ -269,10 +408,8 @@ export function prepareParts(r, variants, locations) {
       issue(r, '组件编号、库存跟踪或嵌套关系异常');
       continue;
     }
-    for (const [loc, level, delta] of [
-      [UK, v.inventoryItem.uk, part.moved],
-      [CN, v.inventoryItem.cn, -part.moved],
-    ]) {
+    for (const [loc, delta] of legsFor(r, part)) {
+      const level = loc === UK ? v.inventoryItem.uk : v.inventoryItem.cn;
       const cached = locations.find((x) => x.item === part.item && x.loc === loc);
       const before = level?.quantities.find((x) => x.name === 'available')?.quantity;
       const onHand = level?.quantities.find((x) => x.name === 'on_hand')?.quantity;
@@ -296,6 +433,7 @@ export function prepareParts(r, variants, locations) {
         locationId: cached.location_id,
         delta,
         before,
+        onHand,
         after: before + delta,
         location: code(loc),
       });

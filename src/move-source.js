@@ -95,3 +95,32 @@ export async function manualRows(client, r) {
     )
   ).rows;
 }
+
+// A "complete" label alone is not proof of a paired kit adjustment. Join each
+// claimed move to its own adjustment and the exact Shopify group in our ledger.
+export async function readPrior(orderId, eventId, client = { query: q }) {
+  return (
+    await client.query(
+      `SELECT m.event_id::text id,m.state,m.receipt,m.adjustment_id,m.finished_at,
+        m.group_gid, e.occurred_at, a.status, a.display_number, a.applied_at, a.shopify_group_gid,
+        COALESCE((
+          SELECT jsonb_agg(jsonb_build_object('item',i.shopify_inventory_item_gid,
+            'loc',loc.shopify_gid,'delta',al.delta,'before',al.qty_before,'after',al.qty_after,
+            'confirmed',(SELECT count(*)=1 FROM inventory_ledger l
+              JOIN inventory_events ae ON ae.id=l.event_id
+              WHERE ae.shopify_group_gid=a.shopify_group_gid AND l.state='available'
+                AND l.item_id=al.item_id AND l.location_id=al.location_id
+                AND l.delta=al.delta AND l.qty_after=al.qty_after))
+            ORDER BY al.id)
+          FROM adjustment_lines al JOIN items i ON i.id=al.item_id
+          JOIN locations loc ON loc.id=al.location_id WHERE al.adjustment_id=a.id
+        ),'[]'::jsonb) legs
+      FROM order_moves m
+      JOIN inventory_events e ON e.id=m.event_id AND e.shopify_group_gid=m.group_gid
+        AND e.reference_document_type='Order' AND e.reference_document_id=m.order_id
+      LEFT JOIN adjustments a ON a.id=m.adjustment_id AND a.move_event_id=m.event_id
+      WHERE m.order_id=$1 AND m.event_id<>$2 ORDER BY e.occurred_at,m.event_id`,
+      [orderId, eventId],
+    )
+  ).rows;
+}

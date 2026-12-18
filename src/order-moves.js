@@ -4,13 +4,15 @@ import { applyAdjustment } from './adjustments.js';
 import { newAdjustmentDisplayNumber } from './adjustment-core.js';
 import { loadLarkConfig } from './lark-settings.js';
 import { postLarkMessage } from './lark-adjustment-notifier.js';
-import { readAudit, readCached, readLevels, readOrder, manualRows } from './move-source.js';
+import { readPrior, readAudit, readCached, readLevels, readOrder, manualRows } from './move-source.js';
 import { baseReceipt, planMove, prepareParts, issue } from './move-plan.js';
 import { moveNotice } from './move-notice.js';
 
 const shop = 'cinegearpro.myshopify.com';
 const eligible = `
-  SELECT e.id, e.shopify_group_gid, e.occurred_at, e.reference_document_id order_id, e.staff_name,e.app_name
+  SELECT e.id, e.shopify_group_gid, e.occurred_at, e.reference_document_id order_id, e.staff_name,e.app_name,
+    EXISTS (SELECT 1 FROM sync_state WHERE key='order_moves_bidirectional_enabled'
+      AND e.occurred_at > ts) AS bidirectional
   FROM inventory_events e
   WHERE e.reason='fulfillment_location_changed' AND e.reference_document_type='Order'
     AND e.shopify_group_gid ~ '^gid://shopify/InventoryAdjustmentGroup/[0-9]+$'
@@ -25,7 +27,7 @@ const eligible = `
 
 // Allocate the regular Stock Track number and both warehouse legs atomically,
 // already locked for application. No editable draft, no second Lark card.
-async function reserve(r, changes) {
+async function reserve(r, changes, history) {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -36,13 +38,31 @@ async function reserve(r, changes) {
       [r.eventId, r],
     );
     if (!claim.rowCount) throw Error('Move already claimed');
+    const stored = await readPrior(claim.rows[0].order_id, r.eventId, client);
+    if (JSON.stringify(stored) !== JSON.stringify(history)) throw Error('Move history changed');
     const conflict = await client.query(
       `
       SELECT 1 FROM adjustment_lines l JOIN adjustments a ON a.id=l.adjustment_id
-      WHERE l.item_id=ANY($1::int[]) AND (a.status='applying' OR a.applied_at >= $2) LIMIT 1`,
-      [changes.map((c) => c.itemId), r.at],
+      WHERE l.item_id=ANY($1::int[]) AND (a.status='applying' OR a.applied_at >= $2
+        OR (a.move_event_id IS NULL AND a.applied_at >= $3)) LIMIT 1`,
+      [changes.map((c) => c.itemId), r.at, history[0]?.occurred_at ?? r.at],
     );
-    if (conflict.rowCount || (await manualRows(client, r)).length) throw Error('Existing adjustment');
+    // Manual corrections made in Shopify or another app have no Stock Track
+    // adjustment number. Check both warehouses, excluding verified prior legs.
+    const edited = await client.query(
+      `SELECT 1 FROM inventory_ledger l JOIN inventory_events e ON e.id=l.event_id
+       WHERE l.item_id=ANY($1::int[]) AND l.location_id=ANY($2::int[])
+         AND l.state IN ('available','on_hand') AND l.occurred_at >= $3
+         AND (e.source_type IN ('admin_manual','stocktake','adjustment')
+           OR (e.source_type='external_app' AND e.reason IN ('manual_adjustment','correction')))
+         AND NOT EXISTS (SELECT 1 FROM adjustments a WHERE a.shopify_group_gid=e.shopify_group_gid
+            AND a.move_event_id IS NOT NULL AND a.status='applied') LIMIT 1`,
+      [changes.map((c) => c.itemId), changes.map((c) => c.locationId), history[0]?.occurred_at ?? r.at],
+    );
+    if (conflict.rowCount || edited.rowCount || (await manualRows(client, r)).length) {
+      issue(r, '组件有其他调整或处理中记录，请核对两仓流水');
+      throw Error('Existing adjustment');
+    }
     const {
       rows: [{ n }],
     } = await client.query('SELECT COALESCE(max(number),0)::int+1 n FROM adjustments');
@@ -67,8 +87,8 @@ async function reserve(r, changes) {
         `INSERT INTO adjustment_lines
         (adjustment_id,item_id,location_id,qty_before,delta,qty_after)
         SELECT $1,item_id,location_id,$4,$5,$6 FROM current_levels
-        WHERE item_id=$2 AND location_id=$3 AND available=$4 RETURNING id`,
-        [a.id, c.itemId, c.locationId, c.before, c.delta, c.after],
+        WHERE item_id=$2 AND location_id=$3 AND available=$4 AND on_hand=$7 RETURNING id`,
+        [a.id, c.itemId, c.locationId, c.before, c.delta, c.after, c.onHand],
       );
       if (!line.rowCount) throw Error('Stock changed');
     }
@@ -132,7 +152,8 @@ export async function processMove(ctx, event, io = {}) {
     audit = await readAudit(event.order_id);
     const getOrder = io.readOrder || readOrder;
     const order = await getOrder(ctx, event.order_id);
-    r = planMove(event, order, audit);
+    const history = await readPrior(event.order_id, event.id);
+    r = planMove(event, order, audit, history);
     fallbackLines(r, audit);
     const parts = r.lines.filter((l) => l.part && l.moved);
     if (parts.length) {
@@ -155,7 +176,7 @@ export async function processMove(ctx, event, io = {}) {
             JSON.stringify(await readAudit(event.order_id)) !== JSON.stringify(audit)
           )
             throw Error('Order changed');
-          const adjustment = await reserve(r, changes);
+          const adjustment = await reserve(r, changes, history);
           r.adjustments.push(adjustment.number);
           const result = await applyAdjustment({
             id: adjustment.id,
@@ -237,6 +258,9 @@ export async function startMoves() {
   await q(
     "INSERT INTO sync_state(key,value,ts) VALUES ('order_moves_enabled','{}',now()) ON CONFLICT DO NOTHING",
   );
+  await q(
+    "INSERT INTO sync_state(key,value,ts) VALUES ('order_moves_bidirectional_enabled','{}',now()) ON CONFLICT DO NOTHING",
+  );
   const tick = () =>
     runMoves().catch((e) => console.error('[order-move] scheduler', e.code || 'unavailable'));
   console.log('[order-move] enabled for new events');
@@ -248,7 +272,7 @@ export async function moveHistory(eventId) {
   const result = await q(
     `SELECT m.event_id,m.receipt,m.state,m.sent_at,m.send_error,m.adjustment_id
     FROM order_moves m WHERE m.order_id=(SELECT order_id FROM order_moves WHERE event_id=$1)
-    ORDER BY m.event_id`,
+    ORDER BY (m.receipt->>'at')::timestamptz,m.event_id`,
     [eventId],
   );
   if (!result.rowCount) return null;

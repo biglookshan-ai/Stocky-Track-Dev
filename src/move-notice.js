@@ -26,7 +26,7 @@ export function movementText(m) {
   );
 }
 function lineText(line) {
-  const qty = line.part ? '× ' + line.qty : '调仓 ' + (line.moved ?? '?') + '/' + line.qty;
+  const qty = (line.part ? '组件调仓 ' : '调仓 ') + (line.moved ?? '?') + '/' + line.qty;
   const movements = line.moves.map((m) => {
     const color = m.delta > 0 ? 'green' : 'red';
     return "<font color='" + color + "'>" + md(movementText(m)) + '</font>';
@@ -54,6 +54,7 @@ export function moveNotice(record, { test = false, shop, handle = 'stock-track-c
     block(
       '**' +
         md(route) +
+        (record.sequence > 1 ? ' · 第 ' + record.sequence + ' 次调仓' : '') +
         '**\n' +
         md(actor) +
         ' · ' +
@@ -86,6 +87,7 @@ export function moveNotice(record, { test = false, shop, handle = 'stock-track-c
     block(
       '**追踪记录**  ·  #' +
         md(eventId) +
+        (record.previousAdjustment ? ' · 上次补调 ' + md(record.previousAdjustment) : '') +
         '\n' +
         (adjustments.length
           ? 'Stock Track · ' + adjustments.map(md).join('、')

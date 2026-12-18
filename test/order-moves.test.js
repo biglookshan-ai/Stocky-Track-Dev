@@ -164,6 +164,12 @@ for (const [label, breakIt] of Object.entries({
   'missing debit': (f) => f.audit.pop(),
   'wrong bundle app': (f) => (f.audit.at(-1).app = '12'),
   'double debit': (f) => f.audit.push(f.audit.at(-1)),
+  'component debit from a different warehouse': (f) => {
+    for (const row of f.audit.filter((x) => x.event === '102')) row.loc = CN;
+  },
+  'debit pair from unrelated events': (f) => (f.audit.at(-1).event = '333'),
+  'kit purchase paired to a different variant': (f) =>
+    (f.audit.find((x) => x.event === '101' && x.item === item(2)).variant = variant(55)),
   'wrong quantity': (f) => (f.parts[1].quantity_in_bundle = 5),
   'unknown kit': (f) => (f.order.kits = null),
   'changed recipe': (f) => (f.lines[1].variant.recipe = null),
@@ -305,6 +311,9 @@ test('isolated PostgreSQL move lifecycle', { skip: !process.env.MOVE_TEST_SOCKET
     await q('UPDATE order_moves SET adjustment_id=NULL');
     await q('DELETE FROM adjustments');
     await q('DELETE FROM order_moves');
+    // Don't leave an orphaned manual event from the previous simulated run.
+    await q('DELETE FROM inventory_ledger WHERE event_id NOT IN (101,102,103)');
+    await q('DELETE FROM inventory_events WHERE id NOT IN (101,102,103)');
     await q('UPDATE current_levels SET available=4,on_hand=5');
     sent.length = 0;
     writes = 0;
@@ -385,4 +394,301 @@ test('isolated PostgreSQL move lifecycle', { skip: !process.env.MOVE_TEST_SOCKET
     assert.equal(sent.length, 1);
     assert.match(sent[0].card.header.title.content, /待核对/);
   });
+
+  // Each journey starts with a two-unit gift and a kit containing 1 + 2 parts.
+  // The fake Shopify endpoint applies exactly the quantities requested. Persist
+  // the simulated webhook's on_hand values separately from the response.
+  async function journey({ initial = UK, kits = 1 } = {}) {
+    await resetCase();
+    await q('DELETE FROM inventory_ledger');
+    await q('DELETE FROM inventory_events');
+    await q(`INSERT INTO sync_state(key,value,ts)
+      VALUES ('order_moves_bidirectional_enabled','{}',now()-interval '1 hour')
+      ON CONFLICT(key) DO UPDATE SET ts=excluded.ts`);
+    const sample = fixture();
+    const { order, variants, audit, lines } = sample;
+    order.createdAt = before(56);
+    order.events.nodes = [];
+    Object.assign(lines[1], { quantity: kits, currentQuantity: kits, unfulfilledQuantity: kits });
+    for (const v of variants) {
+      for (const k of ['uk', 'cn']) v.inventoryItem[k].updatedAt = before(54);
+    }
+    async function post(id, at, rows) {
+      await q(
+        `INSERT INTO inventory_events(id,shopify_group_gid,occurred_at,reason,app_shopify_id,
+        reference_document_type,reference_document_id,recorded_at)
+        VALUES ($1,$2,$3,$4,$5,'Order','42',$3)`,
+        [id, gid('InventoryAdjustmentGroup', id), at, rows[0].reason, rows[0].app],
+      );
+      for (const a of rows)
+        await q(
+          `INSERT INTO inventory_ledger(item_id,location_id,state,delta,qty_after,occurred_at,source_type,attribution,event_id)
+        VALUES ($1,$2,$3,$4,$5,$6,'order','shopifyql',$7)`,
+          [a.item.split('/').pop(), a.loc === UK ? 1 : 2, a.state, a.delta, a.after, at, id],
+        );
+    }
+    for (const id of ['101', '102']) {
+      const rows = audit
+        .filter((a) => a.event === id)
+        .map((a) => ({ ...a, loc: initial, delta: a.item === item(1) ? a.delta : a.delta * kits }));
+      await post(id, before(id === '101' ? 55 : 54), rows);
+    }
+    const requests = [];
+    let at,
+      step = 0;
+    const client = {
+      ...io,
+      readOrder: async () => order,
+      readLevels: async () => variants,
+      request: async (_, mutation, { input, idempotencyKey }) => {
+        const appliedAt = new Date(+new Date(at) + 4 * 60000);
+        requests.push({ idempotencyKey, changes: input.changes });
+        const changes = input.changes.map((c) => {
+          const part = variants.find((x) => x.inventoryItem.id === c.inventoryItemId);
+          const level = part.inventoryItem[c.locationId === UK ? 'uk' : 'cn'];
+          assert.equal(level.quantities[0].quantity, c.changeFromQuantity);
+          for (const x of level.quantities) x.quantity += c.delta;
+          level.updatedAt = appliedAt;
+          return {
+            name: 'available',
+            item: { id: c.inventoryItemId },
+            location: { id: c.locationId },
+            delta: c.delta,
+            quantityAfterChange: level.quantities[0].quantity,
+          };
+        });
+        return {
+          inventoryAdjustQuantities: {
+            userErrors: [],
+            inventoryAdjustmentGroup: {
+              id: gid('InventoryAdjustmentGroup', 5000 + step),
+              createdAt: appliedAt,
+              changes,
+            },
+          },
+        };
+      },
+    };
+    const levelSummary = () =>
+      variants.map((v) => ['uk', 'cn'].map((k) => v.inventoryItem[k].quantities[0].quantity));
+    async function move(from, { gift = 2, kit = 1, run = true } = {}) {
+      step++;
+      at = before(50 - step * 8);
+      const id = String(102 + step);
+      const to = from === UK ? CN : UK;
+      const moved = [gift, kit];
+      const args = {
+        total_quantity: gift + kit,
+        origin_location_id: Number(from.split('/').pop()),
+        destination_location_id: Number(to.split('/').pop()),
+        moved_line_item_ids: [],
+        list_item_content: [],
+      };
+      const rows = [];
+      for (const [index, n] of moved.entries()) {
+        if (!n) continue;
+        args.moved_line_item_ids.push(index + 1);
+        args.list_item_content.push({ sku: lines[index].sku, quantity: n });
+        for (const loc of [from, to])
+          for (const state of ['available', 'committed']) {
+            const delta = (state === 'available' ? 1 : -1) * (loc === from ? n : -n);
+            rows.push({
+              item: item(index + 1),
+              loc,
+              state,
+              delta,
+              after: 5 + delta,
+              reason: 'fulfillment_location_changed',
+              app: '1',
+            });
+          }
+      }
+      order.events.nodes.unshift({ action: 'fulfillment_order_moved', createdAt: at, arguments: [args] });
+      await post(id, at, rows);
+      if (!run) return;
+      await Promise.all([runMoves(client), runMoves(client)]);
+      await runMoves(client);
+      for (const [i, v] of variants.entries()) {
+        for (const [j, k] of ['uk', 'cn'].entries()) {
+          const [av, oh] = v.inventoryItem[k].quantities;
+          const updated = await q(
+            'UPDATE current_levels SET on_hand=$3 WHERE item_id=$1 AND location_id=$2 RETURNING available',
+            [3 + i, 1 + j, oh.quantity],
+          );
+          assert.equal(updated.rows[0].available, av.quantity);
+        }
+      }
+      return (await moveHistory(id)).moves.at(-1);
+    }
+    return { order, variants, requests, client, move, levelSummary };
+  }
+
+  for (const initial of [UK, CN])
+    await t.test('four moves restore both warehouses twice, starting ' + initial, async () => {
+      const j = await journey({ initial });
+      const other = initial === UK ? CN : UK;
+      for (const [i, from] of [initial, other, initial, other].entries()) {
+        const { state, receipt } = await j.move(from);
+        assert.equal(state, 'complete', JSON.stringify(receipt.issues));
+        assert.equal(receipt.sequence, i + 1);
+        assert.equal(j.requests.length, i + 1);
+        assert.equal(sent.length, i + 1);
+        assert.deepEqual(
+          j.requests[i].changes.map((c) => [c.locationId, c.delta]),
+          [
+            [from, 1],
+            [receipt.to, -1],
+            [from, 2],
+            [receipt.to, -2],
+          ],
+        );
+        assert.deepEqual(
+          j.levelSummary(),
+          i % 2
+            ? [
+                [4, 4],
+                [4, 4],
+              ]
+            : initial === UK
+              ? [
+                  [5, 3],
+                  [6, 2],
+                ]
+              : [
+                  [3, 5],
+                  [2, 6],
+                ],
+        );
+        if (i > 0) assert.ok(JSON.stringify(sent[i]).includes('上次补调'));
+      }
+      assert.equal(new Set(j.requests.map((x) => x.idempotencyKey)).size, 4);
+      assert.equal((await moveHistory(103)).moves.length, 4);
+    });
+  await t.test('partial kit transfers use the per-kit balance, independent of gifts', async () => {
+    const j = await journey({ kits: 2 });
+    assert.equal((await j.move(UK, { kit: 0 })).state, 'complete');
+    assert.equal(j.requests.length, 0);
+    for (const from of [UK, UK, CN]) {
+      const result = await j.move(from, { gift: 0 });
+      assert.equal(result.state, 'complete', JSON.stringify(result.receipt.issues));
+    }
+    assert.deepEqual(j.levelSummary(), [
+      [5, 3],
+      [6, 2],
+    ]);
+    assert.equal((await j.move(CN, { gift: 2 })).state, 'complete');
+    assert.deepEqual(j.levelSummary(), [
+      [4, 4],
+      [4, 4],
+    ]);
+    assert.equal(j.requests.length, 4);
+    assert.equal(sent.length, 5);
+  });
+  await t.test('no extra movement when only the gift is sent back', async () => {
+    const j = await journey();
+    await j.move(UK);
+    assert.equal((await j.move(CN, { kit: 0 })).state, 'complete');
+    assert.equal(j.requests.length, 1);
+    assert.match(JSON.stringify(sent[1]), /无需补调/);
+    assert.equal((await j.move(CN, { gift: 0 })).state, 'complete');
+    assert.deepEqual(j.levelSummary(), [
+      [4, 4],
+      [4, 4],
+    ]);
+  });
+  await t.test('same kit cannot be released twice from the same origin', async () => {
+    const j = await journey();
+    await j.move(UK);
+    const result = await j.move(UK);
+    assert.equal(result.state, 'review');
+    assert.match(result.receipt.issues.join(), /超出/);
+    assert.equal(j.requests.length, 1);
+  });
+  await t.test('reverse changes before rollout do not run retrospectively', async () => {
+    const j = await journey({ initial: CN });
+    await q("UPDATE sync_state SET ts=now() WHERE key='order_moves_bidirectional_enabled'");
+    const result = await j.move(CN);
+    assert.equal(result.state, 'review');
+    assert.equal(j.requests.length, 0);
+  });
+  await t.test('new return can verify an older one-way Stock Track receipt', async () => {
+    const j = await journey();
+    await q(
+      "UPDATE sync_state SET ts=now()-interval '38 minutes' WHERE key='order_moves_bidirectional_enabled'",
+    );
+    assert.equal((await j.move(UK)).state, 'complete');
+    await q("UPDATE order_moves SET receipt=receipt-'sequence'-'from'-'to'");
+    assert.equal((await j.move(CN)).state, 'complete');
+    assert.deepEqual(j.levelSummary(), [
+      [4, 4],
+      [4, 4],
+    ]);
+  });
+  await t.test('two moves before the first receipt go to review without applying either', async () => {
+    const j = await journey();
+    await j.move(UK, { run: false });
+    await j.move(CN);
+    assert.deepEqual(
+      (await moveHistory(103)).moves.map((x) => x.state),
+      ['review', 'review'],
+    );
+    assert.equal(j.requests.length, 0);
+    assert.equal(sent.length, 2);
+  });
+  for (const [reason, change] of Object.entries({
+    'previous result uncertain': async () => q("UPDATE order_moves SET state='review'"),
+    'previous status changed': async () => q("UPDATE adjustments SET status='archived'"),
+    'missing link': async () => q('UPDATE order_moves SET adjustment_id=NULL'),
+    'previous quantity changed': async () => q('UPDATE adjustment_lines SET delta=-delta'),
+    'missing Shopify confirmation': async () =>
+      q('DELETE FROM inventory_ledger WHERE event_id NOT IN(101,102,103)'),
+    'receipt contains an incorrect leg': async () =>
+      q(`UPDATE order_moves SET receipt=jsonb_set(receipt,'{lines,2,moves,0,delta}','999')`),
+    'changed order timeline': async (j) => {
+      j.order.events.nodes[0].arguments[0].total_quantity = 1;
+    },
+    'manual adjustment between moves': async () => {
+      await q(
+        "INSERT INTO adjustments(number,display_number,status,applied_at) VALUES (89,'A0089','applied',now()-interval '36 minutes')",
+      );
+      await q(
+        'INSERT INTO adjustment_lines(adjustment_id,item_id,location_id,delta) SELECT id,3,2,1 FROM adjustments WHERE number=89',
+      );
+    },
+    'manual stock correction in Shopify': async () => {
+      await q(`INSERT INTO inventory_events(id,shopify_group_gid,occurred_at,source_type,reason)
+        VALUES(166,'shopify-manual-fake',now()-interval '36 minutes','admin_manual','correction')`);
+      await q(`INSERT INTO inventory_ledger(item_id,location_id,state,delta,occurred_at,source_type,attribution,event_id)
+        VALUES(4,1,'available',1,now()-interval '36 minutes','admin_manual','shopifyql',166)`);
+    },
+    'on hand changed after querying Shopify': async (j) => {
+      let reads = 0;
+      j.client.readOrder = async () => {
+        if (++reads === 2)
+          await q('UPDATE current_levels SET on_hand=on_hand+1 WHERE item_id=4 AND location_id=1');
+        return j.order;
+      };
+    },
+    'target UK insufficient': async (j) => {
+      j.variants[1].inventoryItem.uk.quantities[0].quantity = 1;
+      await q('UPDATE current_levels SET available=1 WHERE item_id=4 AND location_id=1');
+    },
+    'order now partially fulfilled': async (j) => {
+      j.order.displayFulfillmentStatus = 'PARTIALLY_FULFILLED';
+    },
+    'history changes before reservation': async (j) => {
+      j.client.readLevels = async () => {
+        await q("UPDATE order_moves SET state='review' WHERE event_id=103");
+        return j.variants;
+      };
+    },
+  }))
+    await t.test('return blocked · ' + reason, async () => {
+      const j = await journey();
+      assert.equal((await j.move(UK)).state, 'complete');
+      await change(j);
+      assert.equal((await j.move(CN)).state, 'review');
+      assert.equal(j.requests.length, 1);
+      assert.equal(sent.length, 2);
+    });
 });
