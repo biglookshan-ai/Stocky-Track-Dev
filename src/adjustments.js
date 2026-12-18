@@ -429,7 +429,7 @@ export async function getAdjustment(id) {
   };
 }
 
-async function prepareApply(id, shop, applyingStaffId) {
+async function prepareApply(id, shop, applyingStaffId, moveEventId) {
   return transaction(async (client) => {
     const header = await client.query(
       `SELECT a.*, r.name AS reason, s.display_name AS staff_name,
@@ -442,6 +442,8 @@ async function prepareApply(id, shop, applyingStaffId) {
     );
     if (!header.rowCount) throw new Error('调整单不存在');
     const adjustment = header.rows[0];
+    if (String(adjustment.move_event_id ?? '') !== String(moveEventId ?? ''))
+      throw new Error('调仓单请在原调仓记录核对，不能手动重复提交');
     if (adjustment.status === 'applied') return { alreadyApplied: true, adjustment };
     if (adjustment.status === 'archived') throw new Error('已归档调整单不能提交');
     if (!['draft', 'applying'].includes(adjustment.status)) throw new Error('调整单状态不可提交');
@@ -582,9 +584,9 @@ async function finalizeApply(id, group) {
   });
 }
 
-export async function applyAdjustment({ id, ctx, staffId }) {
+export async function applyAdjustment({ id, ctx, staffId, moveEventId, request = graphql }) {
   const adjustmentId = Number(id);
-  const prepared = await prepareApply(adjustmentId, ctx.shop, staffId);
+  const prepared = await prepareApply(adjustmentId, ctx.shop, staffId, moveEventId);
   if (prepared.alreadyApplied) return { alreadyApplied: true, adjustment: await getAdjustment(adjustmentId) };
   const input = buildInventoryAdjustmentInput({
     lines: prepared.lines,
@@ -593,7 +595,7 @@ export async function applyAdjustment({ id, ctx, staffId }) {
   });
   let data;
   try {
-    data = await graphql(ctx, `
+    const mutation = `
       mutation ApplyInventoryAdjustment(
         $input: InventoryAdjustQuantitiesInput!,
         $idempotencyKey: String!
@@ -605,8 +607,9 @@ export async function applyAdjustment({ id, ctx, staffId }) {
           }
           userErrors { field message code }
         }
-      }`,
-    { input, idempotencyKey: prepared.adjustment.idempotency_key });
+      }`;
+    const query = moveEventId ? mutation.replace('quantityAfterChange', 'quantityAfterChange item { id } location { id }') : mutation;
+    data = await request(ctx, query, { input, idempotencyKey: prepared.adjustment.idempotency_key });
   } catch (error) {
     await q('UPDATE adjustments SET apply_error=$2, updated_at=now() WHERE id=$1',
       [adjustmentId, error.message]).catch(() => {});
@@ -622,7 +625,9 @@ export async function applyAdjustment({ id, ctx, staffId }) {
       `${error.code || 'ERROR'}: ${error.message}`).join('；');
     await q(
       `UPDATE adjustments
-       SET status='draft', apply_error=$2, idempotency_key=$3, updated_at=now()
+       SET status=CASE WHEN move_event_id IS NULL THEN 'draft' ELSE 'archived' END,
+           archived_at=CASE WHEN move_event_id IS NULL THEN archived_at ELSE now() END,
+           apply_error=$2, idempotency_key=$3, updated_at=now()
        WHERE id=$1`,
       [adjustmentId, message, idempotencyKey()],
     );
@@ -634,6 +639,14 @@ export async function applyAdjustment({ id, ctx, staffId }) {
     const empty = new Error('Shopify 没有返回调整记录');
     empty.failureKind = 'unknown';
     throw empty;
+  }
+  if (moveEventId) {
+    const changes = payload.inventoryAdjustmentGroup.changes?.filter(x => x.name === 'available') || [];
+    if (changes.length !== prepared.lines.length || !prepared.lines.every(line => changes.some(x =>
+      x.item?.id === line.shopify_inventory_item_gid && x.location?.id === line.shopify_location_gid &&
+      x.delta === line.delta && x.quantityAfterChange === line.qty_after))) {
+      throw new Error('调仓结果待核对');
+    }
   }
   await finalizeApply(adjustmentId, payload.inventoryAdjustmentGroup);
   return { alreadyApplied: false, adjustment: await getAdjustment(adjustmentId) };
@@ -835,9 +848,10 @@ export const REVERSAL_REASON = 'Reversal';
 export async function buildReversalDraft({ adjustmentId, staffId, recordedBy, handledBy = [] }) {
   const id = Number(adjustmentId);
   const header = await q(
-    `SELECT a.id, a.status, a.display_number, a.number FROM adjustments a WHERE a.id=$1`, [id]);
+    `SELECT a.id, a.status, a.display_number, a.number, a.move_event_id FROM adjustments a WHERE a.id=$1`, [id]);
   if (!header.rowCount) throw new Error('调整单不存在');
   const original = header.rows[0];
+  if (original.move_event_id) throw new Error('双仓调仓单不能用单仓撤销，请分别核对两仓');
   if (original.status !== 'applied') throw new Error('只有已提交的调整单可以撤销');
   const existing = await q(
     `SELECT id, display_number, status FROM adjustments

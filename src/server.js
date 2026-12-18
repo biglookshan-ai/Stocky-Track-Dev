@@ -1,4 +1,5 @@
 import express from 'express';
+import { startMoves, moveHistory } from './order-moves.js';
 import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -720,7 +721,7 @@ api.post('/adjustments/:id/apply', async (req, res) => {
     if (shouldNotifyAdjustment(req.body)) {
       try {
         const adjustment = await getAdjustment(req.params.id);
-        if (adjustment) {
+        if (adjustment && !adjustment.move_event_id) {
           await notifyFailedAdjustmentOnce(adjustment, {
             error: e.message, kind: e.failureKind || 'rejected',
           });
@@ -738,6 +739,7 @@ api.post('/adjustments/:id/notify-lark', async (req, res) => {
     if (!req.ctx.staff?.id) return res.status(403).json({ error: '无法识别当前 Shopify 员工账号' });
     const adjustment = await getAdjustment(req.params.id);
     if (!adjustment) return res.status(404).json({ error: '调整单不存在' });
+    if (adjustment.move_event_id) return res.status(409).json({ error: '调仓操作已单独记录' });
     const notification = await notifyAppliedAdjustmentOnce(adjustment);
     if (!notification.configured) {
       return res.status(409).json({ error: '尚未配置 Lark 群机器人 Webhook' });
@@ -1704,6 +1706,7 @@ api.get('/history/:id', async (req, res) => {
     }));
     res.json({
       event: enrichedEvent,
+      move: enrichedEvent.reason === 'fulfillment_location_changed' ? await moveHistory(id) : null,
       rows,
       adjustment,
       shopHandle: req.ctx.shop.replace(/\.myshopify\.com$/i, ''),
@@ -1815,6 +1818,7 @@ const PORT = process.env.PORT || 3000;
 initDb().then(() => {
   app.listen(PORT, () => console.log(`inventory-app listening on :${PORT}`));
   startScheduler();
+  startMoves().catch(e => console.error('[order-move] startup',e.code || 'failed'));
   mergeNearbyProvisionalEvents()
     .then((merged) => {
       if (merged) console.log(`[history] merged ${merged} delayed webhook placeholder(s) at startup`);

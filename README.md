@@ -9,6 +9,8 @@ webhook 实时层（自算 delta）→ 归因层（订单/退款匹配 + 后续 
 
 ## 架构（M0 + M1 + M2 调整已实现）
 
+- [调仓操作](docs/ORDER-MOVES.md) — 订单改仓核对、旧套装组件补调、整单飞书通知和异常处理
+
 - `src/server.js` — Express 入口 + 调度器（webhook 5s / 归因 2min / ShopifyQL 5min / 快照每日）
 - `src/auth-embedded.js` — App Bridge session token → token exchange（同 search-panel）
 - `src/webhooks.js` — HMAC 验证 → 原始落库（幂等）→ 后台处理；订阅注册

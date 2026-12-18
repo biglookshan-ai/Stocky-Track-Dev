@@ -228,6 +228,7 @@ const ACTIVITY_LABEL = {
 };
 const activityLabel = (value) => {
   const key = String(value || 'other').trim().toLowerCase();
+  if (key === 'fulfillment_location_changed') return '调仓操作';
   return ACTIVITY_LABEL[key]
     || key.replace(/[_-]+/g, ' ').replace(/\b\w/g, (letter) => letter.toUpperCase());
 };
@@ -1530,13 +1531,43 @@ async function viewHistory(params = routeParams()) {
   await load();
 }
 
+function moveRecord(history) {
+  if (!history) return '';
+  const ukTime = value => new Intl.DateTimeFormat('en-GB', {
+    timeZone:'Europe/London',weekday:'short',day:'numeric',month:'short',year:'numeric',
+    hour:'2-digit',minute:'2-digit',second:'2-digit'
+  }).format(new Date(value)) + ' UK';
+  const adjustmentLink = (id, number) => `<a class="item-link" href="/adjustments/${Number(id)}">${esc(number)}</a>`;
+  const delta = (before,n,after) => `${esc(before ?? '—')} → ${esc(after ?? '—')} (${n>0?'+':''}${esc(n)})`;
+  return history.moves.map(({receipt:r,state,adjustment_id,sent_at,send_error,event_id}) => `
+    <div class="card">
+      <div class="card-heading"><h2>调仓操作 · ${esc(r.orderName)}</h2>
+        <strong>${state==='complete'?'已完成':state==='review'?'待核对':'处理中'}</strong></div>
+      <p><strong>${esc(r.route)}</strong> · ${esc(r.actor)} · ${ukTime(r.at)} · #${esc(event_id)}</p>
+      ${r.issues.length ? `<div class="notice">${r.issues.map(esc).join('<br>')}</div>` : ''}
+      ${r.lines.map(line=>`<p><strong>${esc(line.no)}. ${esc(line.title)}</strong> · ${esc(line.source)} ·
+        ${line.part?'组件':'调仓'} ${esc(line.moved ?? '?')}/${esc(line.qty)}<br>
+        <span class="muted">SKU ${esc(line.sku)} · Barcode ${esc(line.barcode)}</span><br>
+        ${line.moves.map(m=>`<strong>${esc(m.location)}</strong> ${delta(m.after==null?null:m.after-m.delta,m.delta,m.after)}`).join('　')}
+      </p>`).join('')}
+      ${adjustment_id ? adjustmentLink(adjustment_id,r.adjustments[0]||'Stock Track') : ''}
+      <span class="muted">${sent_at?'飞书已发送 · '+ukTime(sent_at):send_error?'飞书发送结果待核对':'飞书未确认'}</span>
+    </div>`).join('') + (history.manual.length ? `
+      <div class="card"><h2>本单关联的人工调整</h2>
+        ${history.manual.map(a=>`<p>${adjustmentLink(a.id,a.display_number)} · ${esc(a.status)} ·
+          ${esc(a.actor)} · ${a.applied_at?ukTime(a.applied_at):'—'}<br>
+          ${esc(a.name)} · ${esc(a.sku)} · ${delta(a.qty_before,a.delta,a.qty_after)}<br>${esc(a.notes)}</p>`).join('')}
+      </div>` : '');
+}
+
 async function viewHistoryEvent(id) {
   app.innerHTML = `<div class="card">${t('加载中…')}</div>`;
-  const { event, rows, adjustment, shopHandle } = await api(`/history/${id}`);
+  const { event, rows, adjustment, shopHandle, move } = await api(`/history/${id}`);
   app.innerHTML = `
     <div class="page-heading">
       <div><h1>${t('修改记录详情')}</h1><p class="muted">${t('查看本次操作涉及的全部商品与 Shopify 返回的库存状态变化。')}</p></div>
     </div>
+    ${moveRecord(move)}
     <div class="card event-overview">
       <div><span>Date</span><strong>${fmtDate(event.occurred_at)}</strong></div>
       <div><span>Activity</span><strong>${esc(activityLabel(event.activity))}</strong>${srcBadge(event.source_type)}</div>
@@ -2229,13 +2260,14 @@ async function viewAdjustment(id) {
   app.innerHTML = `<div class="card">${t('加载中…')}</div>`;
   const { adjustment } = await api(`/adjustments/${id}`);
   const total = adjustment.lines.reduce((sum, line) => sum + Number(line.delta), 0);
-  const canApply = adjustment.status === 'draft' || adjustment.status === 'applying';
+  const canApply = !adjustment.move_event_id && (adjustment.status === 'draft' || adjustment.status === 'applying');
   app.innerHTML = `
     <div class="page-heading"><div><h1>${adjustmentNumber(adjustment.number, adjustment.display_number)} ${adjustmentStatus(adjustment.status)}</h1></div>
       <div class="button-group">${adjustment.status === 'draft' ? `<a class="button secondary" href="/adjustments/${id}/edit">${t('编辑 Draft')}</a>` : ''}
         ${canApply ? `<button id="apply-adjustment">${adjustment.status === 'applying' ? t('安全重试提交') : t('提交到 Shopify')}</button>` : ''}
         ${canApply ? `<label class="notify-toggle" title="${t('取消勾选后只调整 Shopify，不发送 Lark 群通知')}"><input type="checkbox" id="notify-lark" checked><span>${t('通知')}</span></label>` : ''}
       </div></div>
+    ${adjustment.move_event_id ? `<div class="notice"><a href="/history/${Number(adjustment.move_event_id)}">调仓操作 · View full record</a> · 如需手动纠正，请分别核对两仓，调整备注写明 #CGP 订单号和原因。</div>` : ''}
     ${adjustment.reversal_of ? `<div class="notice"><strong>${t('这是一张撤销单。')}</strong>${t('它把 {number} 的调整数量原样反向抵消。', { number: `<a href="/adjustments/${adjustment.reversal_of.id}">${esc(adjustmentNumber(adjustment.reversal_of.number, adjustment.reversal_of.display_number))}</a>` })}</div>` : ''}
     ${adjustment.reversed_by?.length ? `<div class="notice"><strong>${t('这张调整单已被撤销。')}</strong>${t('撤销单：{numbers}', { numbers: adjustment.reversed_by.map((row) => `<a href="/adjustments/${row.id}">${esc(adjustmentNumber(row.number, row.display_number))}</a>${row.status === 'draft' ? `（${t('草稿，尚未提交')}）` : ''}`).join(listSep) })}</div>` : ''}
     ${adjustment.apply_error ? `<div class="notice adjustment-error"><strong>${t('上次提交信息：')}</strong>${esc(adjustment.apply_error)}</div>` : ''}
@@ -2259,7 +2291,7 @@ async function viewAdjustment(id) {
         <colgroup><col><col class="w-variant"><col class="w-code"><col class="w-n"><col class="w-n"><col class="w-n"></colgroup>
         <thead><tr><th>${t('商品')}</th><th>${t('变体')}</th><th>Barcode / SKU</th><th>Before</th><th>Change</th><th>After</th></tr></thead>
         <tbody>${adjustment.lines.length ? adjustment.lines.map((line) => `<tr>
-          <td><a class="item-link" href="/items/${line.item_id}">${esc(line.product_title || t('(无标题)'))}</a>${line.source === 'local' ? ` <span class="badge">${t('已删除')}</span>` : ''}</td>
+          <td>${adjustment.move_event_id ? `<strong>${esc(line.location)}</strong><br>` : ''}<a class="item-link" href="/items/${line.item_id}">${esc(line.product_title || t('(无标题)'))}</a>${line.source === 'local' ? ` <span class="badge">${t('已删除')}</span>` : ''}</td>
           <td>${variantLabel(line) || '<span class="muted">—</span>'}</td>
           <td><strong>${esc(line.barcode || '—')}</strong>${line.sku ? `<div class="muted small">${esc(line.sku)}</div>` : ''}</td>
           <td class="col-n">${numOrDash(line.qty_before)}</td><td class="col-n"><strong class="${line.delta > 0 ? 'pos' : 'neg'}">${signed(line.delta)}</strong></td>
@@ -2269,7 +2301,7 @@ async function viewAdjustment(id) {
     </div>
     ${canApply ? `<div class="notice"><strong>${t('提交前确认：')}</strong>${t('这一步会真实改变 Shopify Available 库存。系统会先核对最新数量；如库存已被其他订单、员工或 App 修改，提交会停止并要求重新确认。')}</div>` : ''}
     <div class="page-footer-actions">
-      ${adjustment.status === 'applied' && !adjustment.reversed_by?.length && !adjustment.reversal_of ? `<button id="reverse-adjustment" class="quiet">${t('撤销这张调整单')}</button>` : ''}
+      ${!adjustment.move_event_id && adjustment.status === 'applied' && !adjustment.reversed_by?.length && !adjustment.reversal_of ? `<button id="reverse-adjustment" class="quiet">${t('撤销这张调整单')}</button>` : ''}
       ${['draft', 'applied'].includes(adjustment.status) ? `<button id="archive-adjustment" class="quiet">${t('归档')}</button>` : ''}
     </div>`;
   await wireAttachmentActions(id, adjustment.attachments);
