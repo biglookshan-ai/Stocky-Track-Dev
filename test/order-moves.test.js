@@ -231,6 +231,157 @@ for (const [label, breakIt] of Object.entries({
   });
 }
 
+// Kit A contains P3 x 1 and P4 x 2. Kit B contains P3 x 3.
+// Shopify also moves two standalone P3 units on separate lines.
+function mixedFixture() {
+  const f = fixture();
+  f.event.mixed_moves = true;
+  f.event.bidirectional = true;
+  f.event.signed_moves = true;
+  const { lines, parts, audit, args } = f;
+  const b = structuredClone(lines[1]);
+  const recipe = { ...parts[0], bundle_variant_id: 5, quantity_in_bundle: 3 };
+  parts.push(recipe);
+  Object.assign(b, { id: gid('LineItem', 5), sku: 'P5', title: 'Kit B' });
+  Object.assign(b.variant, {
+    id: variant(5),
+    inventoryItem: { id: item(5), tracked: true },
+    barcode: 'PK555',
+    recipe: { jsonValue: [{ ...recipe, quantity: 3 }] },
+  });
+  lines.push(b);
+  audit.push(
+    ...audit.filter((a) => a.item === item(2)).map((a) => ({ ...a, item: item(5), variant: variant(5) })),
+  );
+  for (const a of audit.filter((a) => a.event === '102' && a.item === item(3))) a.delta = -4;
+  const direct = lines[0];
+  Object.assign(direct, {
+    quantity: 1,
+    currentQuantity: 1,
+    unfulfilledQuantity: 1,
+    title: 'Part 3',
+    sku: 'P3',
+  });
+  Object.assign(direct.variant, { id: variant(3), inventoryItem: { id: item(3), tracked: true } });
+  lines.push({ ...direct, id: gid('LineItem', 6) });
+  for (const a of audit.filter((a) => a.item === item(1))) {
+    Object.assign(a, { item: item(3), variant: variant(3) });
+    if (a.event === '103' && a.state === 'available') a.after = 4;
+  }
+  for (const key of ['uk', 'cn']) f.variants[0].inventoryItem[key].updatedAt = f.event.occurred_at;
+  args.moved_line_item_ids = [1, 2, 5, 6];
+  args.list_item_content = lines.map((p) => ({ sku: p.sku, quantity: p.quantity }));
+  args.total_quantity = 4;
+  return f;
+}
+test('two kits, a standalone component and a gift of the same variant reconcile once per location', () => {
+  const f = mixedFixture();
+  const { r, changes } = plan(f);
+  assert.deepEqual(r.issues, []);
+  assert.deepEqual(
+    changes.map((x) => [x.itemId, x.delta, x.after]),
+    [
+      [3, 4, 8],
+      [3, -4, 0],
+      [4, 2, 6],
+      [4, -2, 2],
+    ],
+  );
+  assert.deepEqual(r.lines[0].selected, ['1', '4']);
+  assert.equal(r.lines[0].moved, 2);
+  assert.equal(r.lines.filter((x) => x.part).length, 2);
+  const text = JSON.stringify(moveNotice(r, { shop }));
+  for (const word of [
+    '共用组件 P3',
+    'P2 1 套 × 1 + P5 1 套 × 3 = 4 件',
+    '组件另售 P3',
+    '重复商品 P3',
+    '订单 4 行 · 共 4 件 · 本次调仓 4 件',
+  ])
+    assert.ok(text.includes(word), word);
+});
+test('separate matched kit debit events and coalesced timeline entry', () => {
+  const f = mixedFixture();
+  const rows = f.audit.filter((a) => a.event === '102' && a.item === item(3));
+  for (const a of rows) a.delta = -1;
+  f.audit.push(...rows.map((a) => ({ ...a, event: '108', delta: -3 })));
+  f.args.list_item_content.pop();
+  f.args.list_item_content[0].quantity = 2;
+  const { r, changes } = plan(f);
+  assert.deepEqual(r.issues, []);
+  assert.equal(changes.length, 4);
+});
+test('split Shopify balance rows must form one contiguous transfer', () => {
+  const f = mixedFixture();
+  for (const row of f.audit.filter((a) => a.item === item(3) && a.event === '103')) {
+    row.delta /= 2;
+    f.audit.push({ ...row, after: row.after - row.delta });
+  }
+  assert.equal(plan(f).changes.length, 4);
+  f.audit.at(-1).after += 3;
+  assert.equal(plan(f).changes.length, 0);
+});
+test('original kit ordered twice on separate lines, only second instance moved', () => {
+  const f = fixture();
+  f.event.mixed_moves = true;
+  f.lines.push({ ...f.lines[1], id: gid('LineItem', 7) });
+  f.args.moved_line_item_ids[1] = 7;
+  for (const row of f.audit) if (row.event !== '103' && row.item !== item(1)) row.delta *= 2;
+  f.parts.push(...structuredClone(f.parts));
+  const { r, changes } = plan(f);
+  assert.deepEqual(r.issues, []);
+  assert.deepEqual(r.lines[1].selected, ['3']);
+  assert.deepEqual(
+    changes.map((x) => x.delta),
+    [1, -1, 2, -2],
+  );
+  f.parts.at(-1).quantity_in_bundle++;
+  assert.equal(plan(f).changes.length, 0);
+});
+test('long card keeps exception reasons and all types of mixed rows before truncation', () => {
+  const { r } = plan(mixedFixture());
+  r.issues.push('订单已部分发货', '发现关联的人工调整', '调仓流水不完整');
+  r.outcome = 'stopped';
+  r.notes = Array(100).fill(r.notes).flat();
+  r.lines = Array(80).fill(r.lines).flat();
+  const card = moveNotice(r, { shop }).card;
+  const text = JSON.stringify(card);
+  for (const message of [...r.issues, '未提交补调', '共用组件', '组件另售', '重复商品', '完整记录'])
+    assert.ok(text.includes(message));
+  assert.ok(card.elements.length <= 50);
+  assert.ok(Buffer.byteLength(text) < 26000);
+});
+for (const [label, change] of Object.entries({
+  'late pre-launch event': (f) => (f.event.mixed_moves = false),
+  'duplicated timeline ID': (f) => (f.args.moved_line_item_ids[3] = 1),
+  'wrong variant posting': (f) =>
+    (f.audit.find((a) => a.event === '103' && a.item === item(3)).variant = variant(100)),
+  'standalone purchase not confirmed': (f) =>
+    (f.audit = f.audit.filter((a) => !(a.event === '101' && a.item === item(3)))),
+  'partial legacy debit': (f) =>
+    f.audit.filter((a) => a.event === '102' && a.item === item(3)).forEach((a) => (a.delta = -3)),
+  'same SKU different variant': (f) => (f.lines[3].variant = { ...f.lines[3].variant, id: variant(91) }),
+  'shared component SKU differs': (f) => (f.parts.at(-1).sku = 'unknown'),
+  'post-move level missing': (f) => (f.variants[0].inventoryItem.cn.updatedAt = before(8)),
+  'post-move balance stale': (f) =>
+    f.audit.find((a) => a.event === '103' && a.item === item(3) && a.state === 'available').after++,
+  'still in fulfillment': (f) => (f.order.displayFulfillmentStatus = 'PARTIALLY_FULFILLED'),
+  'unexpected duplicate adjustment': (f) => f.audit.push({ ...f.audit.find((a) => a.event === '102') }),
+  'different product in timeline': (f) => (f.args.list_item_content[0].sku = 'P5'),
+  'nested mixed kit': (f) => (f.variants[0].recipe = { id: 'nested' }),
+})) {
+  test('mixed receipt stops all component changes · ' + label, () => {
+    const f = mixedFixture();
+    change(f);
+    const { r, changes } = plan(f);
+    assert.deepEqual(changes, []);
+    assert.ok(r.issues.length);
+    const card = moveNotice({ ...r, outcome: 'stopped' }, { shop }).card;
+    assert.equal(card.header.template, 'orange');
+    assert.match(JSON.stringify(card), /未提交补调/);
+  });
+}
+
 // Run against an empty, isolated test database on a private local socket only.
 // Both Shopify writes and Lark delivery are injected fakes.
 test('isolated PostgreSQL move lifecycle', { skip: !process.env.MOVE_TEST_SOCKET }, async (t) => {
@@ -429,15 +580,20 @@ test('isolated PostgreSQL move lifecycle', { skip: !process.env.MOVE_TEST_SOCKET
   // Each journey starts with a two-unit gift and a kit containing 1 + 2 parts.
   // The fake Shopify endpoint applies exactly the quantities requested. Persist
   // the simulated webhook's on_hand values separately from the response.
-  async function journey({ initial = UK, kits = 1 } = {}) {
+  async function journey({ initial = UK, kits = 1, mixed = false } = {}) {
     await resetCase();
     await q('DELETE FROM inventory_ledger');
     await q('DELETE FROM inventory_events');
     await q(`INSERT INTO sync_state(key,value,ts)
       VALUES ('order_moves_bidirectional_enabled','{}',now()-interval '1 hour'),
-        ('order_moves_signed_enabled','{}',now()-interval '1 hour')
+        ('order_moves_signed_enabled','{}',now()-interval '1 hour'),('order_moves_mixed_enabled','{}',now()-interval '1 hour')
       ON CONFLICT(key) DO UPDATE SET ts=excluded.ts`);
-    const sample = fixture();
+    const sample = mixed ? mixedFixture() : fixture();
+    if (mixed)
+      await q(
+        "INSERT INTO items(id,sku,shopify_variant_gid,shopify_inventory_item_gid) VALUES (5,'P5',$1,$2) ON CONFLICT(id) DO NOTHING",
+        [variant(5), item(5)],
+      );
     const { order, variants, audit, lines } = sample;
     order.createdAt = before(56);
     order.events.nodes = [];
@@ -508,9 +664,9 @@ test('isolated PostgreSQL move lifecycle', { skip: !process.env.MOVE_TEST_SOCKET
       at = before(50 - step * 8);
       const id = String(102 + step);
       const to = from === UK ? CN : UK;
-      const moved = [gift, kit];
+      const moved = mixed ? [1, kit, 1, 1] : [gift, kit];
       const args = {
-        total_quantity: gift + kit,
+        total_quantity: moved.reduce((a, b) => a + b, 0),
         origin_location_id: Number(from.split('/').pop()),
         destination_location_id: Number(to.split('/').pop()),
         moved_line_item_ids: [],
@@ -519,17 +675,30 @@ test('isolated PostgreSQL move lifecycle', { skip: !process.env.MOVE_TEST_SOCKET
       const rows = [];
       for (const [index, n] of moved.entries()) {
         if (!n) continue;
-        args.moved_line_item_ids.push(index + 1);
+        args.moved_line_item_ids.push(Number(lines[index].id.split('/').pop()));
         args.list_item_content.push({ sku: lines[index].sku, quantity: n });
+        if (mixed && index === 3) continue;
         for (const loc of [from, to])
           for (const state of ['available', 'committed']) {
-            const delta = (state === 'available' ? 1 : -1) * (loc === from ? n : -n);
+            const units = mixed && index === 0 ? 2 : n;
+            const delta = (state === 'available' ? 1 : -1) * (loc === from ? units : -units);
+            let after = 5 + delta;
+            if (mixed && index === 0 && state === 'available') {
+              // The standalone commitment moves before the kit debit.
+              const level = variants[0].inventoryItem[loc === UK ? 'uk' : 'cn'];
+              after = level.quantities[0].quantity += delta;
+              level.updatedAt = at;
+              await q('UPDATE current_levels SET available=$1 WHERE item_id=3 AND location_id=$2', [
+                after,
+                loc === UK ? 1 : 2,
+              ]);
+            }
             rows.push({
-              item: item(index + 1),
+              item: lines[index].variant.inventoryItem.id,
               loc,
               state,
               delta,
-              after: 5 + delta,
+              after,
               reason: 'fulfillment_location_changed',
               app: '1',
             });
@@ -605,6 +774,76 @@ test('isolated PostgreSQL move lifecycle', { skip: !process.env.MOVE_TEST_SOCKET
       assert.equal((await q('SELECT count(*)::int n FROM adjustment_lines WHERE qty_after<0')).rows[0].n, 6);
     });
 
+  for (const initial of [UK, CN])
+    await t.test('mixed order grouped once through a full return · ' + initial, async () => {
+      const j = await journey({ mixed: true, initial });
+      await setPart(j, 0, initial, -3, 1);
+      const other = initial === UK ? CN : UK;
+      await setPart(j, 0, other, 0, 0);
+      const start = j.levelSummary();
+      const result = await j.move(initial);
+      assert.equal(result.state, 'complete', JSON.stringify(result.receipt.issues));
+      assert.equal(result.receipt.outcome, 'applied');
+      assert.deepEqual(
+        j.requests[0].changes.map((x) => [x.inventoryItemId, x.locationId, x.changeFromQuantity, x.delta]),
+        [
+          [item(3), initial, -1, 4],
+          [item(3), other, -2, -4],
+          [item(4), initial, 4, 2],
+          [item(4), other, 4, -2],
+        ],
+      );
+      const card = JSON.stringify(sent[0]);
+      for (const label of [
+        '共用组件',
+        '重复商品',
+        '组件另售',
+        'Shopify 自动处理',
+        'Stock Track 自动补调',
+        '-2 → -6',
+      ])
+        assert.ok(card.includes(label), label);
+      assert.equal((await j.move(other)).state, 'complete');
+      assert.deepEqual(j.levelSummary(), start);
+      assert.equal(j.requests.length, 2);
+      assert.equal(sent.length, 2);
+    });
+  for (const [label, breakIt] of Object.entries({
+    启用前: async () => q("update sync_state set ts=now() where key='order_moves_mixed_enabled'"),
+    部分发货: async (j) => (j.order.displayFulfillmentStatus = 'PARTIALLY_FULFILLED'),
+    人工调整: async () => {
+      await q(
+        "INSERT INTO adjustments(number,display_number,notes,status) VALUES (91,'A0091','#CGP900000 调仓','applied')",
+      );
+      await q(
+        'INSERT INTO adjustment_lines(adjustment_id,item_id,location_id,delta) SELECT id,3,2,-1 FROM adjustments WHERE number=91',
+      );
+    },
+    组件扣减: async () =>
+      q("delete from inventory_ledger where event_id=102 and item_id=3 and state='on_hand'"),
+  }))
+    await t.test('mixed card warns without mutation · ' + label, async () => {
+      const j = await journey({ mixed: true });
+      await breakIt(j);
+      const row = await j.move(UK);
+      assert.equal(row.state, 'review');
+      assert.equal(row.receipt.outcome, 'stopped');
+      assert.equal(j.requests.length, 0);
+      assert.equal(sent.length, 1);
+      const card = JSON.stringify(sent[0]);
+      for (const word of ['待核对', '未提交补调', '共用组件', '组件另售', '重复商品', label])
+        assert.ok(card.includes(word), word);
+      if (label === '人工调整') assert.match(card, /A0091/);
+      if (label === '组件扣减') assert.match(card, /P3 · 未确认 Bundles.app/);
+    });
+  await t.test('shared kit return verifies the allocation as well as the total', async () => {
+    const j = await journey({ mixed: true });
+    assert.equal((await j.move(UK)).state, 'complete');
+    await q("UPDATE order_moves SET receipt=jsonb_set(receipt,'{lines,2,terms,0,per}','2')");
+    assert.equal((await j.move(CN)).state, 'review');
+    assert.equal(j.requests.length, 1);
+    assert.match(JSON.stringify(sent[1]), /历史调仓/);
+  });
   await t.test('one scarce component does not block the other or double charge a gift', async () => {
     const j = await journey();
     await setPart(j, 1, CN, 1, 1);

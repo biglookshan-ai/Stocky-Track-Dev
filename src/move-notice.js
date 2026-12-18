@@ -25,8 +25,17 @@ export function movementText(m) {
     m.location + '  ' + (m.after == null ? '—' : m.after - m.delta + ' → ' + m.after) + ' (' + delta + ')'
   );
 }
-function lineText(line) {
-  const qty = (line.part ? '组件调仓 ' : '调仓 ') + (line.moved ?? '?') + '/' + line.qty;
+function lineText(line, outcome) {
+  const label = line.part ? (line.moves.length ? '组件补调 ' : '组件涉及 ') : '调仓 ';
+  const qty = label + (line.moved ?? '?') + '/' + line.qty;
+  const noMoves =
+    line.moved === 0
+      ? '本次未调仓'
+      : line.part && outcome === 'stopped'
+        ? '未提交补调'
+        : line.part && outcome === 'rejected'
+          ? '补调被拒绝'
+          : '未确认变动，请核对';
   const movements = line.moves.map((m) => {
     const color = m.delta > 0 ? 'green' : 'red';
     return "<font color='" + color + "'>" + md(movementText(m)) + '</font>';
@@ -34,7 +43,15 @@ function lineText(line) {
   return [
     '**' + md(line.no) + '. ' + md(line.title) + '**  ·  ' + qty,
     'SKU ' + md(line.sku) + '  ·  Barcode ' + md(line.barcode),
-    movements.join('   |   ') || (line.moved === 0 ? '本次未调仓' : '未确认变动，请核对'),
+    ...(line.rows
+      ? [
+          '原订单 ' +
+            line.rows.map((x) => '第 ' + md(x.no) + ' 行 × ' + md(x.qty)).join('、') +
+            (line.selected?.length ? ' · 调动第 ' + line.selected.map(md).join('、') + ' 行' : ''),
+        ]
+      : []),
+    movements.join('   |   ') || noMoves,
+    ...(line.problems || []).map((problem) => '需核对 · ' + md(problem)),
   ].join('\n');
 }
 
@@ -43,14 +60,13 @@ export function moveNotice(record, { test = false, shop, handle = 'stock-track-c
   const attention = issues.length > 0;
   const rows = lines.filter((x) => !x.part);
   const parts = lines.length - rows.length;
+  const rowCount = rows.reduce((n, x) => n + (x.rows?.length || 1), 0);
   const total = rows.reduce((n, x) => n + x.qty, 0);
   const moved = rows.some((x) => x.moved == null) ? '?' : rows.reduce((n, x) => n + x.moved, 0);
   const status = attention ? '待核对' : '已完成';
   const prefix = test ? '【测试】Stock Track · ' : '';
   const elements = [
-    ...(test
-      ? [block('**仅供预览 · 模拟自动补调，未修改库存**\n原单组件已由员工通过 A0053、A0054 处理。')]
-      : []),
+    ...(test ? [block('**仅供预览 · 未修改库存**')] : []),
     block(
       '**' +
         md(route) +
@@ -60,21 +76,78 @@ export function moveNotice(record, { test = false, shop, handle = 'stock-track-c
         ' · ' +
         time(at) +
         ' UK\n订单 ' +
-        rows.length +
+        rowCount +
         ' 行 · 共 ' +
         total +
         ' 件 · 本次调仓 ' +
         moved +
         ' 件' +
-        (parts ? ' · 另列 ' + parts + ' 行组件' : ''),
+        (parts ? ' · 另列 ' + parts + ' 行组件' : '') +
+        (record.outcome === 'applied'
+          ? '\nShopify 已处理订单行 · Stock Track 已补调 ' +
+            lines.filter((x) => x.part && x.moved).length +
+            ' 种组件'
+          : ''),
     ),
-    ...(attention ? [block('**请先核对流水，避免重复调整**\n' + issues.map(md).join('\n'))] : []),
+    ...(attention
+      ? [
+          block(
+            '**' +
+              (record.outcome === 'stopped'
+                ? 'Stock Track 未提交补调'
+                : record.outcome === 'rejected'
+                  ? 'Shopify 已拒绝补调'
+                  : '补调结果待确认') +
+              ' · 请先查流水，避免重复调整**\n' +
+              issues
+                .map((reason) => {
+                  const affected = lines.filter((x) => x.problems?.includes(reason));
+                  const skus = affected
+                    .slice(0, 3)
+                    .map((x) => md([...(x.sku || '第 ' + x.no + ' 行')].slice(0, 40).join('')));
+                  return (
+                    (skus.length
+                      ? skus.join('、') +
+                        (affected.length > 3 ? ' 等 ' + affected.length + ' 项' : '') +
+                        ' · '
+                      : '') + md(reason)
+                  );
+                })
+                .join('\n'),
+          ),
+        ]
+      : []),
   ];
+  // Keep every applicable category above the item list on large orders.
+  if (record.notes?.length) {
+    const groups = new Map();
+    for (const note of record.notes) {
+      const kind = note.split(' ')[0];
+      if (!groups.has(kind)) groups.set(kind, []);
+      groups.get(kind).push(note);
+    }
+    const notes = [];
+    for (const [kind, entries] of groups) {
+      const first = entries[0];
+      notes.push(
+        [...first].slice(0, 220).join('') +
+          ([...first].length > 220 ? '…' : '') +
+          (entries.length > 1 ? '（另有 ' + (entries.length - 1) + ' 项）' : ''),
+      );
+    }
+    const all = record.notes.map(md).join('\n');
+    elements.push(
+      block(
+        '**本次调仓说明**\n' +
+          (Buffer.byteLength(all) <= 4800 ? all : notes.map(md).join('\n') + '\n更多明细见完整记录。'),
+      ),
+    );
+  }
   const details = [];
   for (const label of new Set(lines.map((x) => x.source))) {
     const entries = lines.filter((x) => x.source === label);
     details.push({ tag: 'hr' }, block('**' + md(label) + '（' + entries.length + '）**'));
-    for (const line of entries) details.push(block(lineText(line)));
+    for (const line of entries) details.push(block(lineText(line, record.outcome)));
   }
   const path =
     'https://admin.shopify.com/store/' +
@@ -90,9 +163,13 @@ export function moveNotice(record, { test = false, shop, handle = 'stock-track-c
         (record.previousAdjustment ? ' · 上次补调 ' + md(record.previousAdjustment) : '') +
         '\n' +
         (adjustments.length
-          ? 'Stock Track · ' + adjustments.map(md).join('、')
+          ? (record.outcome === 'stopped' ? '关联人工调整 · ' : 'Stock Track · ') +
+            adjustments.slice(0, 12).map(md).join('、') +
+            (adjustments.length > 12 ? '（更多见完整记录）' : '')
           : attention
-            ? '未确认补调结果'
+            ? record.outcome === 'stopped'
+              ? 'Stock Track 未提交补调'
+              : '未确认补调结果'
             : 'Stock Track 无需补调'),
     ),
     {

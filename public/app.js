@@ -1544,10 +1544,14 @@ function moveRecord(history) {
       <div class="card-heading"><h2>调仓操作 · ${esc(r.orderName)}</h2>
         <strong>${state==='complete'?'已完成':state==='review'?'待核对':'处理中'}</strong></div>
       <p><strong>${esc(r.route)}</strong> · ${esc(r.actor)} · ${ukTime(r.at)} · #${esc(event_id)}</p>
+      ${r.notes?.length ? `<p><strong>本次调仓说明</strong><br>${r.notes.map(esc).join('<br>')}</p>` : ''}
+      ${r.outcome==='stopped' ? '<p>Stock Track 未提交补调</p>' : r.outcome==='unknown' ? '<p>补调结果待确认，请先核对两仓流水</p>' : r.outcome==='rejected' ? '<p>Shopify 已拒绝补调</p>' : ''}
       ${r.issues.length ? `<div class="notice">${r.issues.map(esc).join('<br>')}</div>` : ''}
       ${r.lines.map(line=>`<p><strong>${esc(line.no)}. ${esc(line.title)}</strong> · ${esc(line.source)} ·
         ${line.part?'组件':'调仓'} ${esc(line.moved ?? '?')}/${esc(line.qty)}<br>
         <span class="muted">SKU ${esc(line.sku)} · Barcode ${esc(line.barcode)}</span><br>
+        ${line.problems?.length ? '<strong>需核对</strong> · '+line.problems.map(esc).join('、')+'<br>' : ''}
+        ${line.rows?.length ? '原订单 '+line.rows.map(x=>'第 '+esc(x.no)+' 行 × '+esc(x.qty)).join('、')+(line.selected?.length?' · 调动第 '+line.selected.map(esc).join('、')+' 行':'')+'<br>':''}
         ${line.moves.map(m=>`<strong>${esc(m.location)}</strong> ${delta(m.after==null?null:m.after-m.delta,m.delta,m.after)}`).join('　')}
       </p>`).join('')}
       ${adjustment_id ? adjustmentLink(adjustment_id,r.adjustments[0]||'Stock Track') : ''}

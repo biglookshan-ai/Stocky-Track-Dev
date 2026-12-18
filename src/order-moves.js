@@ -14,7 +14,9 @@ const eligible = `
     EXISTS (SELECT 1 FROM sync_state WHERE key='order_moves_bidirectional_enabled'
       AND e.occurred_at > ts) AS bidirectional,
     EXISTS (SELECT 1 FROM sync_state WHERE key='order_moves_signed_enabled'
-      AND e.occurred_at > ts) AS signed_moves
+      AND e.occurred_at > ts) AS signed_moves,
+    EXISTS (SELECT 1 FROM sync_state WHERE key='order_moves_mixed_enabled'
+      AND e.occurred_at > ts) AS mixed_moves
   FROM inventory_events e
   WHERE e.reason='fulfillment_location_changed' AND e.reference_document_type='Order'
     AND e.shopify_group_gid ~ '^gid://shopify/InventoryAdjustmentGroup/[0-9]+$'
@@ -41,7 +43,10 @@ async function reserve(r, changes, history) {
     );
     if (!claim.rowCount) throw Error('Move already claimed');
     const stored = await readPrior(claim.rows[0].order_id, r.eventId, client);
-    if (JSON.stringify(stored) !== JSON.stringify(history)) throw Error('Move history changed');
+    if (JSON.stringify(stored) !== JSON.stringify(history)) {
+      issue(r, '上次调仓记录发生变化，需核对上次补调');
+      throw Error('Move history changed');
+    }
     const conflict = await client.query(
       `
       SELECT 1 FROM adjustment_lines l JOIN adjustments a ON a.id=l.adjustment_id
@@ -61,7 +66,9 @@ async function reserve(r, changes, history) {
             AND a.move_event_id IS NOT NULL AND a.status='applied') LIMIT 1`,
       [changes.map((c) => c.itemId), changes.map((c) => c.locationId), history[0]?.occurred_at ?? r.at],
     );
-    if (conflict.rowCount || edited.rowCount || (await manualRows(client, r)).length) {
+    const manual = await manualRows(client, r);
+    addManualReferences(r, manual);
+    if (conflict.rowCount || edited.rowCount || manual.length) {
       issue(r, '组件有其他调整或处理中记录，请核对两仓流水');
       throw Error('Existing adjustment');
     }
@@ -92,7 +99,10 @@ async function reserve(r, changes, history) {
         WHERE item_id=$2 AND location_id=$3 AND available=$4 AND on_hand=$7 RETURNING id`,
         [a.id, c.itemId, c.locationId, c.before, c.delta, c.after, c.onHand],
       );
-      if (!line.rowCount) throw Error('Stock changed');
+      if (!line.rowCount) {
+        issue(r, '提交前组件库存发生变化，请重新核对两仓余额');
+        throw Error('Stock changed');
+      }
     }
     await client.query('UPDATE order_moves SET adjustment_id=$2 WHERE event_id=$1', [r.eventId, a.id]);
     await client.query('COMMIT');
@@ -111,6 +121,7 @@ function addManualReferences(r, manual) {
   issue(r, '发现关联的人工调整，已停止自动补调');
 }
 async function finish(r) {
+  if (!r.outcome) r.outcome = r.issues.length ? 'stopped' : 'not_needed';
   await q(
     `UPDATE order_moves SET state=$2,receipt=$3,finished_at=now()
     WHERE event_id=$1 AND finished_at IS NULL`,
@@ -158,8 +169,17 @@ export async function processMove(ctx, event, io = {}) {
     r = planMove(event, order, audit, history);
     fallbackLines(r, audit);
     const parts = r.lines.filter((l) => l.part && l.moved);
+    if (/^#CGP\d+$/.test(r.orderName)) {
+      const manual = await manualRows(pool, r);
+      if (parts.length || r.issues.length) addManualReferences(r, manual);
+      else if (manual.length)
+        r.notes.push(
+          '关联人工调整 · ' +
+            [...new Set(manual.map((a) => a.display_number))].join('、') +
+            '，本次仅移动独立行',
+        );
+    }
     if (parts.length) {
-      addManualReferences(r, await manualRows(pool, r));
       if (Date.now() - new Date(r.at) > 3600000 || +new Date(r.at) > Date.now())
         issue(r, '调仓超过一小时或时间异常');
       if (!r.issues.length) {
@@ -182,10 +202,13 @@ export async function processMove(ctx, event, io = {}) {
             !latest ||
             JSON.stringify(latest) !== JSON.stringify(order) ||
             JSON.stringify(await readAudit(event.order_id)) !== JSON.stringify(audit)
-          )
+          ) {
+            issue(r, '核对期间订单或调仓流水有更新，请检查最后一次改仓');
             throw Error('Order changed');
+          }
           const adjustment = await reserve(r, changes, history);
           r.adjustments.push(adjustment.number);
+          r.outcome = 'unknown';
           const result = await applyAdjustment({
             id: adjustment.id,
             ctx,
@@ -193,6 +216,7 @@ export async function processMove(ctx, event, io = {}) {
             request: io.request,
           });
           if (result.adjustment.status !== 'applied') throw Error('Unconfirmed adjustment');
+          r.outcome = 'applied';
           for (const part of parts) {
             part.source = 'Stock Track 自动补调';
             part.moves = changes
@@ -204,11 +228,12 @@ export async function processMove(ctx, event, io = {}) {
     }
   } catch (error) {
     fallbackLines(r, audit);
+    if (error.failureKind === 'rejected') r.outcome = 'rejected';
     issue(
       r,
       error.failureKind === 'rejected'
         ? 'Shopify 拒绝补调，库存未确认'
-        : r.adjustments.length
+        : r.outcome === 'unknown'
           ? '补调结果未确认，先查调整单和两仓流水'
           : '无法完成核对，未执行自动补调',
     );
@@ -250,7 +275,10 @@ export async function runMoves(io = {}) {
     const stranded = await q(`SELECT m.receipt,a.display_number FROM order_moves m
       LEFT JOIN adjustments a ON a.id=m.adjustment_id WHERE finished_at IS NULL`);
     for (const { receipt, display_number } of stranded.rows) {
-      if (display_number) receipt.adjustments = [display_number];
+      if (display_number) {
+        receipt.adjustments = [display_number];
+        receipt.outcome = 'unknown';
+      }
       issue(receipt, '任务中断，需检查实际流水，请勿重复扣减');
       await finish(receipt);
     }
@@ -271,6 +299,9 @@ export async function startMoves() {
   );
   await q(
     "INSERT INTO sync_state(key,value,ts) VALUES ('order_moves_signed_enabled','{}',now()) ON CONFLICT DO NOTHING",
+  );
+  await q(
+    "INSERT INTO sync_state(key,value,ts) VALUES ('order_moves_mixed_enabled','{}',now()) ON CONFLICT DO NOTHING",
   );
   const tick = () =>
     runMoves().catch((e) => console.error('[order-move] scheduler', e.code || 'unavailable'));
