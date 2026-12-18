@@ -420,12 +420,13 @@ export function prepareParts(r, variants, locations) {
         !Number.isInteger(onHand) ||
         before !== cached.available ||
         onHand !== cached.on_hand ||
-        !(+new Date(level.updatedAt) < +new Date(r.at)) ||
-        (delta < 0 && (before + delta < 0 || onHand + delta < 0))
+        !(+new Date(level.updatedAt) < +new Date(r.at))
       ) {
-        issue(r, '组件库存不足、已变动或两端数据不一致');
+        issue(r, '组件仓位未启用、库存已变动或两端数据不一致');
         continue;
       }
+      // Transfer the exact order debit even across zero. Shopify applies the
+      // available delta once. Never issue a second adjustment for on_hand.
       changes.push({
         item: part.item,
         loc,

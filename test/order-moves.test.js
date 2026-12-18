@@ -132,6 +132,37 @@ test('exact debit, gift and legacy kit move only parts with their multipliers', 
   );
   assert.equal(r.lines.length, 4);
 });
+test('component transfers use signed balances and preserve the exact moved quantity', () => {
+  for (const from of [-9, -1, 0, 1, 20]) {
+    for (const to of [-9, -1, 0, 1, 20]) {
+      const f = fixture();
+      for (const [i, v] of f.variants.entries()) {
+        for (const [j, key] of ['uk', 'cn'].entries()) {
+          const n = j === 0 ? from : to;
+          const level = v.inventoryItem[key];
+          level.quantities[0].quantity = n;
+          level.quantities[1].quantity = n + i;
+          Object.assign(f.cache[2 * i + j], { available: n, on_hand: n + i });
+        }
+      }
+      const { r, changes } = plan(f);
+      assert.deepEqual(r.issues, []);
+      assert.deepEqual(
+        changes.map((x) => x.after),
+        [from + 1, to - 1, from + 2, to - 2],
+      );
+      assert.deepEqual(
+        changes.map((x) => x.item),
+        [item(3), item(3), item(4), item(4)],
+      );
+      assert.equal(
+        changes.reduce((sum, c) => sum + c.delta, 0),
+        0,
+      );
+    }
+  }
+});
+
 test('moving one gift only shows the whole order and does not move the kit', () => {
   const f = fixture();
   f.audit = f.audit.filter((x) => x.event !== '103' || x.item === item(1));
@@ -176,9 +207,9 @@ for (const [label, breakIt] of Object.entries({
   'nested part': (f) => (f.variants[1].recipe = { id: 'nested' }),
   'inactive CN': (f) => (f.variants[0].inventoryItem.cn.isActive = false),
   'newer Shopify update': (f) => (f.variants[1].inventoryItem.uk.updatedAt = before(1)),
-  'insufficient CN': (f) => {
-    f.variants[1].inventoryItem.cn.quantities[0].quantity = 1;
-    f.cache[3].available = 1;
+  'missing actual balance': (f) => {
+    f.variants[1].inventoryItem.cn.quantities[0].quantity = null;
+    f.cache[3].available = null;
   },
   'cache mismatch': (f) => (f.cache[0].on_hand = 4),
   'non matching SKU': (f) => (f.variants[0].sku = 'x'),
@@ -403,7 +434,8 @@ test('isolated PostgreSQL move lifecycle', { skip: !process.env.MOVE_TEST_SOCKET
     await q('DELETE FROM inventory_ledger');
     await q('DELETE FROM inventory_events');
     await q(`INSERT INTO sync_state(key,value,ts)
-      VALUES ('order_moves_bidirectional_enabled','{}',now()-interval '1 hour')
+      VALUES ('order_moves_bidirectional_enabled','{}',now()-interval '1 hour'),
+        ('order_moves_signed_enabled','{}',now()-interval '1 hour')
       ON CONFLICT(key) DO UPDATE SET ts=excluded.ts`);
     const sample = fixture();
     const { order, variants, audit, lines } = sample;
@@ -522,6 +554,112 @@ test('isolated PostgreSQL move lifecycle', { skip: !process.env.MOVE_TEST_SOCKET
     }
     return { order, variants, requests, client, move, levelSummary };
   }
+
+  async function setPart(j, idx, warehouse, available, onHand = available) {
+    const level = j.variants[idx].inventoryItem[warehouse === UK ? 'uk' : 'cn'];
+    level.quantities[0].quantity = available;
+    level.quantities[1].quantity = onHand;
+    await q('UPDATE current_levels SET available=$3,on_hand=$4 WHERE item_id=$1 AND location_id=$2', [
+      idx + 3,
+      warehouse === UK ? 1 : 2,
+      available,
+      onHand,
+    ]);
+  }
+
+  for (const initial of [UK, CN])
+    await t.test('signed moves and returns through zero · ' + initial, async () => {
+      const other = initial === UK ? CN : UK;
+      const j = await journey({ initial, kits: 2 });
+      await setPart(j, 0, initial, -3, 0);
+      await setPart(j, 0, other, -2, 0);
+      await setPart(j, 1, initial, -4, -4);
+      await setPart(j, 1, other, 0, 0);
+      const balances = () =>
+        structuredClone(
+          j.variants.map((v) =>
+            ['uk', 'cn'].map((k) => v.inventoryItem[k].quantities.map((q) => q.quantity)),
+          ),
+        );
+      const baseline = balances();
+      const first = await j.move(initial, { kit: 2 });
+      assert.equal(first.state, 'complete', JSON.stringify(first.receipt.issues));
+      assert.deepEqual(
+        j.requests[0].changes.map((c) => [c.inventoryItemId, c.locationId, c.changeFromQuantity, c.delta]),
+        [
+          [item(3), initial, -3, 2],
+          [item(3), other, -2, -2],
+          [item(4), initial, -4, 4],
+          [item(4), other, 0, -4],
+        ],
+      );
+      assert.deepEqual(
+        first.receipt.lines.filter((x) => x.part).flatMap((x) => x.moves.map((m) => m.after)),
+        [-1, -4, 0, -4],
+      );
+      assert.match(JSON.stringify(sent[0]), /0 → -4/);
+      assert.equal((await j.move(other, { kit: 2 })).state, 'complete');
+      assert.deepEqual(balances(), baseline);
+      assert.equal(j.requests.length, 2);
+      assert.equal(sent.length, 2);
+      assert.equal((await q('SELECT count(*)::int n FROM adjustment_lines WHERE qty_after<0')).rows[0].n, 6);
+    });
+
+  await t.test('one scarce component does not block the other or double charge a gift', async () => {
+    const j = await journey();
+    await setPart(j, 1, CN, 1, 1);
+    assert.equal((await j.move(UK)).state, 'complete');
+    assert.deepEqual(j.levelSummary(), [
+      [5, 3],
+      [6, -1],
+    ]);
+    assert.equal(j.requests[0].changes.length, 4);
+    // Goods received into CN later have no adjustment event for this order.
+    await setPart(j, 1, CN, 0, 0);
+    await q(`INSERT INTO inventory_events(id,shopify_group_gid,occurred_at,reason,reference_document_type,reference_document_id)
+      VALUES (904,'gid://shopify/InventoryAdjustmentGroup/904',now()-interval '36 minutes','shipment_received','Inventory::Transfer','42')`);
+    await runMoves(j.client);
+    await runMoves(j.client);
+    assert.equal(j.requests.length, 1);
+    assert.equal(sent.length, 1);
+    assert.deepEqual(j.levelSummary(), [
+      [5, 3],
+      [6, 0],
+    ]);
+    assert.equal((await j.move(CN)).state, 'complete');
+    assert.deepEqual(j.levelSummary(), [
+      [4, 4],
+      [4, 2],
+    ]);
+  });
+
+  await t.test(
+    'legacy insufficient events remain untouched even after signed policy is enabled',
+    async () => {
+      const j = await journey();
+      await setPart(j, 1, CN, 1, 1);
+      await q("UPDATE sync_state SET ts=now() WHERE key='order_moves_signed_enabled'");
+      const rec = await j.move(UK);
+      assert.equal(rec.state, 'review');
+      assert.match(rec.receipt.issues.join(), /启用前/);
+      await q("UPDATE sync_state SET ts=now()-interval '1 hour' WHERE key='order_moves_signed_enabled'");
+      await runMoves(j.client);
+      assert.equal(j.requests.length, 0);
+      assert.equal(sent.length, 1);
+    },
+  );
+
+  await t.test('insufficient UK on return still applies exactly the original quantity', async () => {
+    const j = await journey();
+    await j.move(UK);
+    await setPart(j, 1, UK, 1, 1);
+    assert.equal((await j.move(CN)).state, 'complete');
+    assert.deepEqual(j.levelSummary(), [
+      [4, 4],
+      [-1, 4],
+    ]);
+    assert.equal(j.requests.length, 2);
+  });
 
   for (const initial of [UK, CN])
     await t.test('four moves restore both warehouses twice, starting ' + initial, async () => {
@@ -668,10 +806,6 @@ test('isolated PostgreSQL move lifecycle', { skip: !process.env.MOVE_TEST_SOCKET
           await q('UPDATE current_levels SET on_hand=on_hand+1 WHERE item_id=4 AND location_id=1');
         return j.order;
       };
-    },
-    'target UK insufficient': async (j) => {
-      j.variants[1].inventoryItem.uk.quantities[0].quantity = 1;
-      await q('UPDATE current_levels SET available=1 WHERE item_id=4 AND location_id=1');
     },
     'order now partially fulfilled': async (j) => {
       j.order.displayFulfillmentStatus = 'PARTIALLY_FULFILLED';

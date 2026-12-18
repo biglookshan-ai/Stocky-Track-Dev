@@ -12,7 +12,9 @@ const shop = 'cinegearpro.myshopify.com';
 const eligible = `
   SELECT e.id, e.shopify_group_gid, e.occurred_at, e.reference_document_id order_id, e.staff_name,e.app_name,
     EXISTS (SELECT 1 FROM sync_state WHERE key='order_moves_bidirectional_enabled'
-      AND e.occurred_at > ts) AS bidirectional
+      AND e.occurred_at > ts) AS bidirectional,
+    EXISTS (SELECT 1 FROM sync_state WHERE key='order_moves_signed_enabled'
+      AND e.occurred_at > ts) AS signed_moves
   FROM inventory_events e
   WHERE e.reason='fulfillment_location_changed' AND e.reference_document_type='Order'
     AND e.shopify_group_gid ~ '^gid://shopify/InventoryAdjustmentGroup/[0-9]+$'
@@ -167,6 +169,12 @@ export async function processMove(ctx, event, io = {}) {
         );
         const cached = await readCached(parts.map((l) => l.item));
         const changes = prepareParts(r, levels, cached);
+        // A late arrival from before rollout keeps its original write policy.
+        if (
+          event.signed_moves !== true &&
+          changes.some((c) => c.delta < 0 && (c.after < 0 || c.onHand + c.delta < 0))
+        )
+          issue(r, '负库存调仓功能启用前的记录，请核对原流水');
         if (changes.length === 2 * parts.length && !r.issues.length) {
           // Re-read after level queries. A later move/cancellation/edit must veto the write.
           const latest = await getOrder(ctx, event.order_id);
@@ -260,6 +268,9 @@ export async function startMoves() {
   );
   await q(
     "INSERT INTO sync_state(key,value,ts) VALUES ('order_moves_bidirectional_enabled','{}',now()) ON CONFLICT DO NOTHING",
+  );
+  await q(
+    "INSERT INTO sync_state(key,value,ts) VALUES ('order_moves_signed_enabled','{}',now()) ON CONFLICT DO NOTHING",
   );
   const tick = () =>
     runMoves().catch((e) => console.error('[order-move] scheduler', e.code || 'unavailable'));
