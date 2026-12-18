@@ -645,7 +645,13 @@ export async function applyAdjustment({ id, ctx, staffId, moveEventId, request =
     if (changes.length !== prepared.lines.length || !prepared.lines.every(line => changes.some(x =>
       x.item?.id === line.shopify_inventory_item_gid && x.location?.id === line.shopify_location_gid &&
       x.delta === line.delta && x.quantityAfterChange === line.qty_after))) {
-      throw new Error('调仓结果待核对');
+      // Shopify may leave quantityAfterChange null even after applying all legs.
+      // Preserve the group identity for history matching. Do not resubmit.
+      const unconfirmed = new Error('调仓结果待核对');
+      unconfirmed.failureKind = 'unconfirmed';
+      unconfirmed.expectedGroup = payload.inventoryAdjustmentGroup.id;
+      unconfirmed.missingAfter = changes.some(x => x.quantityAfterChange == null);
+      throw unconfirmed;
     }
   }
   await finalizeApply(adjustmentId, payload.inventoryAdjustmentGroup);

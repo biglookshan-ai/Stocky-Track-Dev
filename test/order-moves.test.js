@@ -4,7 +4,7 @@ import { planMove, prepareParts, UK, CN } from '../src/move-plan.js';
 import { moveNotice } from '../src/move-notice.js';
 import { processMove, runMoves, moveHistory } from '../src/order-moves.js';
 import { initDb, pool, q } from '../src/db.js';
-import { manualRows } from '../src/move-source.js';
+import { manualRows, reconcileMove } from '../src/move-source.js';
 import { applyAdjustment, buildReversalDraft } from '../src/adjustments.js';
 
 const shop = 'cinegearpro.myshopify.com';
@@ -180,8 +180,8 @@ test('moving one gift only shows the whole order and does not move the kit', () 
     [1, 0, 0, 0],
   );
   const card = moveNotice(r, { shop }).card;
-  assert.match(card.header.title.content, /调仓操作/);
-  assert.match(JSON.stringify(card), /无需补调/);
+  assert.match(card.header.title.content, /Warehouse move/);
+  assert.match(JSON.stringify(card), /No Stock Track adjustment required/);
 });
 test('two seconds of audit rounding tolerated with identical item IDs, quantities and locations', () => {
   const f = fixture();
@@ -292,11 +292,11 @@ test('two kits, a standalone component and a gift of the same variant reconcile 
   assert.equal(r.lines.filter((x) => x.part).length, 2);
   const text = JSON.stringify(moveNotice(r, { shop }));
   for (const word of [
-    '共用组件 P3',
-    'P2 1 套 × 1 + P5 1 套 × 3 = 4 件',
-    '组件另售 P3',
-    '重复商品 P3',
-    '订单 4 行 · 共 4 件 · 本次调仓 4 件',
+    'Shared component P3',
+    'P2 1 × 1 + P5 1 × 3 = 4 units',
+    'Separate item P3',
+    'Repeated item P3',
+    'Order lines 4 · Units 4 · Moved 4',
   ])
     assert.ok(text.includes(word), word);
 });
@@ -340,13 +340,26 @@ test('original kit ordered twice on separate lines, only second instance moved',
 });
 test('long card keeps exception reasons and all types of mixed rows before truncation', () => {
   const { r } = plan(mixedFixture());
-  r.issues.push('订单已部分发货', '发现关联的人工调整', '调仓流水不完整');
+  r.issues.push(
+    '订单已部分发货，请核对剩余未发数量',
+    '发现关联的人工调整，已停止自动补调',
+    '调仓流水与订单商品不匹配',
+  );
   r.outcome = 'stopped';
   r.notes = Array(100).fill(r.notes).flat();
   r.lines = Array(80).fill(r.lines).flat();
   const card = moveNotice(r, { shop }).card;
   const text = JSON.stringify(card);
-  for (const message of [...r.issues, '未提交补调', '共用组件', '组件另售', '重复商品', '完整记录'])
+  for (const message of [
+    'Partially fulfilled',
+    'manual adjustment',
+    'does not match',
+    'did not submit',
+    'Shared component',
+    'Separate item',
+    'Repeated item',
+    'full record',
+  ])
     assert.ok(text.includes(message));
   assert.ok(card.elements.length <= 50);
   assert.ok(Buffer.byteLength(text) < 26000);
@@ -378,7 +391,7 @@ for (const [label, change] of Object.entries({
     assert.ok(r.issues.length);
     const card = moveNotice({ ...r, outcome: 'stopped' }, { shop }).card;
     assert.equal(card.header.template, 'orange');
-    assert.match(JSON.stringify(card), /未提交补调/);
+    assert.match(JSON.stringify(card), /did not submit/);
   });
 }
 
@@ -465,7 +478,7 @@ test('isolated PostgreSQL move lifecycle', { skip: !process.env.MOVE_TEST_SOCKET
   await runMoves(io);
   assert.equal(sent.length, 1);
   assert.equal(writes, 1);
-  assert.match(sent[0].card.header.title.content, /已完成/);
+  assert.match(sent[0].card.header.title.content, /Completed/);
   const hist = await moveHistory('103');
   assert.equal(hist.moves[0].state, 'complete');
   assert.ok(hist.moves[0].sent_at);
@@ -514,6 +527,160 @@ test('isolated PostgreSQL move lifecycle', { skip: !process.env.MOVE_TEST_SOCKET
     assert.equal(sent.length, 1);
     assert.match(JSON.stringify(sent[0].card), /A0088/);
   });
+  // Mirrors a real transfer: the mutation succeeds but quantityAfterChange
+  // is null, and ShopifyQL evidence arrives later than inventory webhooks.
+  for (const mode of [
+    'late',
+    'lost response',
+    'double group',
+    'wrong on hand',
+    'wrong reference',
+    'incomplete sync',
+    'interrupted',
+    'wrong item',
+    'wrong after',
+    'wrong group',
+    'wrong app',
+    'missing on_hand',
+    'correction',
+  ]) {
+    await t.test('deferred ledger verification · ' + mode, async () => {
+      await resetCase();
+      const pending = {
+        ...io,
+        request: async (...args) => {
+          const response = await io.request(...args);
+          if (mode === 'lost response') throw Error('remote timeout');
+          for (const change of response.inventoryAdjustQuantities.inventoryAdjustmentGroup.changes)
+            change.quantityAfterChange = null;
+          return response;
+        },
+      };
+      await runMoves(pending);
+      await runMoves(pending);
+      assert.equal(sent.length, 0);
+      const [row] = (await moveHistory(103)).moves;
+      assert.equal(row.state, 'applying');
+      assert.equal(row.receipt.verificationReason, mode === 'lost response' ? 'unknown' : 'missing_balance');
+      assert.equal(writes, 1);
+      if (mode === 'interrupted')
+        await q("update order_moves set receipt=receipt-'outcome'-'expectedGroup'-'adjustments'");
+      const [a] = (await q('SELECT * FROM adjustments WHERE id=$1', [row.adjustment_id])).rows;
+      const group = gid('InventoryAdjustmentGroup', mode === 'wrong group' ? 999 : 104);
+      await q(
+        `INSERT INTO inventory_events(id,shopify_group_gid,occurred_at,reason,app_shopify_id,reference_document_uri)
+       VALUES(950,$1,now(),'correction',$2,$3)`,
+        [group, mode === 'wrong app' ? '1' : '400595615745', a.reference_document_uri],
+      );
+      async function historyState(state) {
+        await q(
+          `INSERT INTO inventory_ledger(item_id,location_id,state,delta,qty_after,occurred_at,source_type,attribution,event_id,reference_document_uri)
+          SELECT item_id,location_id,$2,delta,qty_after+CASE WHEN $2='on_hand' THEN 1 ELSE 0 END,now(),'external_app','shopifyql',950,$3
+          FROM adjustment_lines WHERE adjustment_id=$1`,
+          [a.id, state, a.reference_document_uri],
+        );
+      }
+      if (mode === 'incomplete sync') {
+        await q("update adjustments set created_at=now()-interval '6 minutes'");
+        await q(
+          "update sync_state set value=jsonb_set(value,'{running}','true') where key='inventory_history_sync'",
+        );
+        await runMoves(pending);
+        assert.equal(sent.length, 0);
+        await q(
+          "update sync_state set value=jsonb_set(value,'{running}','false') where key='inventory_history_sync'",
+        );
+      }
+      if (mode === 'double group')
+        await q(
+          `INSERT INTO inventory_events(id,shopify_group_gid,occurred_at,reason,app_shopify_id,reference_document_uri)
+       VALUES(951,$1,now(),'correction','400595615745',$2)`,
+          [gid('InventoryAdjustmentGroup', 505), a.reference_document_uri],
+        );
+      if (mode === 'late') {
+        await historyState('available');
+        await runMoves(pending);
+        assert.equal(sent.length, 0);
+        await historyState('on_hand');
+      } else {
+        await historyState('available');
+        if (mode !== 'missing on_hand') await historyState('on_hand');
+      }
+      if (mode === 'wrong on hand')
+        await q("update inventory_ledger set delta=-delta where event_id=950 and state='on_hand'");
+      if (mode === 'wrong reference')
+        await q(
+          "update inventory_ledger set reference_document_uri='other' where event_id=950 and location_id=2",
+        );
+      if (mode === 'wrong item')
+        await q('UPDATE inventory_ledger SET item_id=1 WHERE event_id=950 AND item_id=3');
+      if (mode === 'wrong after')
+        await q('UPDATE inventory_ledger SET qty_after=3 WHERE event_id=950 AND location_id=1');
+      if (mode === 'missing on_hand')
+        await q("UPDATE adjustments SET created_at=now()-interval '16 minutes'");
+      // Unrelated subsequent receipts must never be overwritten by the reconciliation.
+      await q('UPDATE current_levels SET available=19,on_hand=23 WHERE item_id=3');
+      if (mode === 'correction') {
+        await q(
+          "UPDATE order_moves SET state='review',finished_at=now(),sent_at=now(),send_started_at=now(),receipt=$1",
+          [
+            {
+              ...row.receipt,
+              outcome: 'unknown',
+              expectedGroup: null,
+              issues: ['补调结果未确认，先查调整单和两仓流水'],
+            },
+          ],
+        );
+        const client = await pool.connect();
+        try {
+          const correction = { order: row.receipt.orderName, orderId: '42', group, number: a.display_number };
+          assert.equal(
+            await reconcileMove(client, 103, { correction: { ...correction, orderId: 'unrelated' } }),
+            'skip',
+          );
+          await client.query('BEGIN');
+          assert.equal(await reconcileMove(client, 103, { correction }), 'verified');
+          await client.query('COMMIT');
+          assert.equal(await reconcileMove(client, 103, { correction }), 'skip');
+        } finally {
+          client.release();
+        }
+      }
+      await Promise.all([runMoves(io), runMoves(io)]);
+      await runMoves(io);
+      assert.equal(writes, 1);
+      assert.equal(sent.length, mode === 'correction' ? 0 : 1);
+      assert.doesNotMatch(JSON.stringify(sent), /\p{Script=Han}/u);
+      const done = (await moveHistory(103)).moves[0];
+      const text = JSON.stringify(moveNotice(done.receipt, { shop }));
+      assert.doesNotMatch(text, /\p{Script=Han}/u);
+      if (['late', 'incomplete sync', 'lost response', 'interrupted', 'correction'].includes(mode)) {
+        assert.equal(done.state, 'complete', JSON.stringify(done.receipt.issues));
+        assert.equal(done.receipt.verification.group, group);
+        assert.match(text, /Verified against Shopify history/);
+        assert.deepEqual(
+          done.receipt.lines.filter((x) => x.part).flatMap((x) => x.moves.map((m) => m.delta)),
+          [1, -1, 2, -2],
+        );
+        assert.equal(
+          (await q('select status from adjustments where id=$1', [a.id])).rows[0].status,
+          'applied',
+        );
+        assert.equal((await q('select * from inventory_ledger where event_id=950')).rowCount, 8);
+        assert.equal(
+          (await q('select * from current_levels where item_id=3 and available=19 and on_hand=23')).rowCount,
+          2,
+        );
+        if (mode === 'correction') assert.match(text, /Verified complete. No manual adjustment needed/);
+      } else {
+        assert.equal(done.state, 'review');
+        assert.match(text, /Needs review/);
+        assert.doesNotMatch(text, /Components adjusted by Stock Track/);
+      }
+    });
+  }
+
   for (const failure of ['network', 'partial response', 'stale quantity']) {
     await t.test('manual review and no retry on ' + failure, async () => {
       await resetCase();
@@ -532,11 +699,15 @@ test('isolated PostgreSQL move lifecycle', { skip: !process.env.MOVE_TEST_SOCKET
         },
       };
       await runMoves(fail);
+      if (failure !== 'stale quantity') {
+        assert.equal(sent.length, 0);
+        await q("UPDATE adjustments SET created_at=now()-interval '17 minutes' WHERE status='applying'");
+      }
       await runMoves(io);
       assert.equal(writes, 1);
       assert.equal(sent.length, 1);
-      assert.match(sent[0].card.header.title.content, /待核对/);
-      assert.doesNotMatch(JSON.stringify(sent[0].card), /Stock Track 自动补调/);
+      assert.match(sent[0].card.header.title.content, /Needs review/);
+      assert.doesNotMatch(JSON.stringify(sent[0].card), /Components adjusted by Stock Track/);
       const row = (await moveHistory(103)).moves[0];
       assert.equal(row.state, 'review');
       await assert.rejects(() => applyAdjustment({ id: row.adjustment_id, ctx: io.ctx }), /重复提交/);
@@ -551,7 +722,7 @@ test('isolated PostgreSQL move lifecycle', { skip: !process.env.MOVE_TEST_SOCKET
     });
     assert.equal(writes, 0);
     assert.equal(sent.length, 1);
-    assert.match(sent[0].card.header.title.content, /待核对/);
+    assert.match(sent[0].card.header.title.content, /Needs review/);
   });
   await t.test('Lark timeout never repeats inventory writes or duplicate alerts', async () => {
     await resetCase();
@@ -574,7 +745,7 @@ test('isolated PostgreSQL move lifecycle', { skip: !process.env.MOVE_TEST_SOCKET
     await runMoves(io);
     assert.equal(writes, 1);
     assert.equal(sent.length, 1);
-    assert.match(sent[0].card.header.title.content, /待核对/);
+    assert.match(sent[0].card.header.title.content, /Needs review/);
   });
 
   // Each journey starts with a two-unit gift and a kit containing 1 + 2 parts.
@@ -795,11 +966,11 @@ test('isolated PostgreSQL move lifecycle', { skip: !process.env.MOVE_TEST_SOCKET
       );
       const card = JSON.stringify(sent[0]);
       for (const label of [
-        '共用组件',
-        '重复商品',
-        '组件另售',
-        'Shopify 自动处理',
-        'Stock Track 自动补调',
+        'Shared component',
+        'Repeated item',
+        'Separate item',
+        'Handled by Shopify',
+        'Components adjusted by Stock Track',
         '-2 → -6',
       ])
         assert.ok(card.includes(label), label);
@@ -831,10 +1002,22 @@ test('isolated PostgreSQL move lifecycle', { skip: !process.env.MOVE_TEST_SOCKET
       assert.equal(j.requests.length, 0);
       assert.equal(sent.length, 1);
       const card = JSON.stringify(sent[0]);
-      for (const word of ['待核对', '未提交补调', '共用组件', '组件另售', '重复商品', label])
+      for (const word of [
+        'Needs review',
+        'did not submit',
+        'Shared component',
+        'Separate item',
+        'Repeated item',
+        {
+          启用前: 'predates',
+          部分发货: 'Partially fulfilled',
+          人工调整: 'manual adjustment',
+          组件扣减: 'deduction',
+        }[label],
+      ])
         assert.ok(card.includes(word), word);
       if (label === '人工调整') assert.match(card, /A0091/);
-      if (label === '组件扣减') assert.match(card, /P3 · 未确认 Bundles.app/);
+      if (label === '组件扣减') assert.match(card, /P3 · The original Bundles.app/);
     });
   await t.test('shared kit return verifies the allocation as well as the total', async () => {
     const j = await journey({ mixed: true });
@@ -842,7 +1025,7 @@ test('isolated PostgreSQL move lifecycle', { skip: !process.env.MOVE_TEST_SOCKET
     await q("UPDATE order_moves SET receipt=jsonb_set(receipt,'{lines,2,terms,0,per}','2')");
     assert.equal((await j.move(CN)).state, 'review');
     assert.equal(j.requests.length, 1);
-    assert.match(JSON.stringify(sent[1]), /历史调仓/);
+    assert.match(JSON.stringify(sent[1]), /Previous move/);
   });
   await t.test('one scarce component does not block the other or double charge a gift', async () => {
     const j = await journey();
@@ -936,7 +1119,7 @@ test('isolated PostgreSQL move lifecycle', { skip: !process.env.MOVE_TEST_SOCKET
                   [2, 6],
                 ],
         );
-        if (i > 0) assert.ok(JSON.stringify(sent[i]).includes('上次补调'));
+        if (i > 0) assert.ok(JSON.stringify(sent[i]).includes('Previous adjustment'));
       }
       assert.equal(new Set(j.requests.map((x) => x.idempotencyKey)).size, 4);
       assert.equal((await moveHistory(103)).moves.length, 4);
@@ -966,7 +1149,7 @@ test('isolated PostgreSQL move lifecycle', { skip: !process.env.MOVE_TEST_SOCKET
     await j.move(UK);
     assert.equal((await j.move(CN, { kit: 0 })).state, 'complete');
     assert.equal(j.requests.length, 1);
-    assert.match(JSON.stringify(sent[1]), /无需补调/);
+    assert.match(JSON.stringify(sent[1]), /No Stock Track adjustment required/);
     assert.equal((await j.move(CN, { gift: 0 })).state, 'complete');
     assert.deepEqual(j.levelSummary(), [
       [4, 4],

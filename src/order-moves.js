@@ -4,7 +4,15 @@ import { applyAdjustment } from './adjustments.js';
 import { newAdjustmentDisplayNumber } from './adjustment-core.js';
 import { loadLarkConfig } from './lark-settings.js';
 import { postLarkMessage } from './lark-adjustment-notifier.js';
-import { readPrior, readAudit, readCached, readLevels, readOrder, manualRows } from './move-source.js';
+import {
+  reconcileMove,
+  readPrior,
+  readAudit,
+  readCached,
+  readLevels,
+  readOrder,
+  manualRows,
+} from './move-source.js';
 import { baseReceipt, planMove, prepareParts, issue } from './move-plan.js';
 import { moveNotice } from './move-notice.js';
 
@@ -25,6 +33,8 @@ const eligible = `
     AND e.occurred_at < now()-interval '3 minutes'
     AND e.recorded_at < now()-interval '45 seconds'
     AND NOT EXISTS (SELECT 1 FROM order_moves m WHERE m.group_gid=e.shopify_group_gid)
+    AND NOT EXISTS (SELECT 1 FROM order_moves m WHERE m.order_id=e.reference_document_id
+      AND m.state='applying' AND m.finished_at IS NULL)
     AND EXISTS (SELECT 1 FROM sync_state WHERE key='inventory_history_sync'
       AND value->>'running'='false' AND (value->>'cursor')::timestamptz > e.occurred_at+interval '1 minute')
   ORDER BY e.occurred_at,e.id LIMIT 10`;
@@ -229,6 +239,19 @@ export async function processMove(ctx, event, io = {}) {
   } catch (error) {
     fallbackLines(r, audit);
     if (error.failureKind === 'rejected') r.outcome = 'rejected';
+    if (r.outcome === 'unknown' && !r.issues.length) {
+      r.outcome = 'verifying';
+      r.expectedGroup = error.expectedGroup || null;
+      r.verificationReason = error.missingAfter ? 'missing_balance' : error.failureKind || 'unconfirmed';
+      const pending = await q(
+        `UPDATE order_moves m SET receipt=$2 FROM adjustments a
+        WHERE m.event_id=$1 AND m.state='applying' AND m.finished_at IS NULL AND m.adjustment_id=a.id
+          AND a.status='applying' AND a.move_event_id=m.event_id AND a.reference_document_uri IS NOT NULL`,
+        [event.id, r],
+      );
+      if (pending.rowCount) return r;
+      r.outcome = 'unknown';
+    }
     issue(
       r,
       error.failureKind === 'rejected'
@@ -266,15 +289,60 @@ async function notify(config, send) {
   }
 }
 
+// This pass runs under the scheduler lock. A pending receipt is never eligible
+// for another mutation. Only its matching ledger can confirm it.
+async function verifyPending() {
+  const pending = await q(`SELECT event_id,receipt FROM order_moves WHERE state='applying'
+    AND finished_at IS NULL AND receipt->>'outcome'='verifying' ORDER BY event_id`);
+  for (const row of pending.rows) {
+    const db = await pool.connect();
+    try {
+      await db.query('BEGIN');
+      const result = await reconcileMove(db, row.event_id);
+      if (result !== 'waiting' && result !== 'verified') {
+        const r = row.receipt;
+        r.outcome = 'unknown';
+        issue(
+          r,
+          result === 'timeout'
+            ? '等待 Shopify 流水超时，请先核实调整单'
+            : '调整单与 Shopify 流水不一致，请核对两仓',
+        );
+        await db.query(
+          `UPDATE order_moves SET state='review',receipt=$2,finished_at=now()
+          WHERE event_id=$1 AND state='applying' AND finished_at IS NULL AND receipt->>'outcome'='verifying'`,
+          [row.event_id, r],
+        );
+      }
+      await db.query('COMMIT');
+    } catch (error) {
+      await db.query('ROLLBACK');
+      console.error('[order-move] verification failed', row.event_id, error.code || 'check');
+    } finally {
+      db.release();
+    }
+  }
+}
 export async function runMoves(io = {}) {
   return withLock('stock-track-order-moves', 0, async () => {
     const ctx = io.ctx || (await offlineCtx());
     if (ctx.shop !== shop) throw Error('Unexpected shop');
     // The advisory lock is held for this entire pass. Any in-flight rows found
     // here survived a crash. Do not reissue the mutation, even on pod restart.
-    const stranded = await q(`SELECT m.receipt,a.display_number FROM order_moves m
-      LEFT JOIN adjustments a ON a.id=m.adjustment_id WHERE finished_at IS NULL`);
-    for (const { receipt, display_number } of stranded.rows) {
+    const stranded =
+      await q(`SELECT m.receipt,a.display_number,a.status,a.reference_document_uri FROM order_moves m
+      LEFT JOIN adjustments a ON a.id=m.adjustment_id WHERE finished_at IS NULL AND m.receipt->>'outcome' IS DISTINCT FROM 'verifying'`);
+    for (const { receipt, display_number, status, reference_document_uri } of stranded.rows) {
+      if (display_number && status === 'applying' && reference_document_uri && !receipt.issues.length) {
+        receipt.adjustments = [display_number];
+        receipt.outcome = 'verifying';
+        receipt.verificationReason = 'interrupted';
+        await q(
+          "UPDATE order_moves SET receipt=$2 WHERE event_id=$1 AND state='applying' AND finished_at IS NULL",
+          [receipt.eventId, receipt],
+        );
+        continue;
+      }
       if (display_number) {
         receipt.adjustments = [display_number];
         receipt.outcome = 'unknown';
@@ -282,6 +350,7 @@ export async function runMoves(io = {}) {
       issue(receipt, '任务中断，需检查实际流水，请勿重复扣减');
       await finish(receipt);
     }
+    await verifyPending();
     const config = io.config || (await loadLarkConfig());
     if (!config.settings.enabled || !config.webhookUrl) return;
     for (const event of (await q(eligible)).rows) await processMove(ctx, event, io);

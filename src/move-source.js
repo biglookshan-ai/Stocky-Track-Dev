@@ -124,3 +124,166 @@ export async function readPrior(orderId, eventId, client = { query: q }) {
     )
   ).rows;
 }
+
+// Reconcile a submitted move with ShopifyQL. Never call the mutation, insert
+// synthetic stock history, or overwrite a later balance in current_levels.
+// Caller supplies one transaction. A finished case needs an explicit,
+// independently checked order, adjustment number and group ID.
+export async function reconcileMove(client, eventId, { correction, preview = false } = {}) {
+  const read = async (sql, args) => (await client.query(sql, args)).rows;
+  const [a] = await read(
+    `
+    SELECT m.event_id,m.order_id,m.state,m.finished_at,m.sent_at,m.send_started_at,m.receipt,
+      a.id,a.created_at,a.display_number,a.reference_document_uri,a.status,
+      a.shopify_group_gid,a.applied_at,
+      (now()>=a.created_at+interval '15 minutes' OR
+       (now()>=a.created_at+interval '5 minutes' AND EXISTS(
+       SELECT FROM sync_state WHERE key='inventory_history_sync' AND value->>'running'='false'
+       AND (value->>'cursor')::timestamptz > a.created_at+interval '1 minute'))) expired
+    FROM order_moves m JOIN adjustments a ON a.id=m.adjustment_id AND a.move_event_id=m.event_id
+    WHERE m.event_id=$1 ${preview ? '' : 'FOR UPDATE OF m,a'}`,
+    [eventId],
+  );
+  if (!a || a.status !== 'applying' || a.applied_at || a.shopify_group_gid) return 'skip';
+  const r = a.receipt;
+  if (correction) {
+    if (
+      a.state !== 'review' ||
+      !a.finished_at ||
+      r.outcome !== 'unknown' ||
+      !a.sent_at ||
+      r.orderName !== correction.order ||
+      a.order_id !== correction.orderId ||
+      a.display_number !== correction.number ||
+      r.issues.length !== 1 ||
+      r.issues[0] !== '补调结果未确认，先查调整单和两仓流水'
+    )
+      return 'skip';
+  } else if (
+    a.state !== 'applying' ||
+    a.finished_at ||
+    a.send_started_at ||
+    r.outcome !== 'verifying' ||
+    r.issues.length
+  )
+    return 'skip';
+  const parts = r.lines.filter((l) => l.part && l.moved);
+  const ref = a.reference_document_uri;
+  if (
+    !parts.length ||
+    !ref ||
+    !ref.endsWith('/adjustments/' + a.id) ||
+    r.eventId !== String(eventId) ||
+    r.adjustments.length !== 1 ||
+    r.adjustments[0] !== a.display_number ||
+    ![UK, CN].includes(r.from) ||
+    ![UK, CN].includes(r.to) ||
+    r.from === r.to
+  )
+    return 'conflict';
+  const groups = await read(
+    `
+    SELECT id, shopify_group_gid gid, occurred_at, reason, app_shopify_id
+    FROM inventory_events
+    WHERE reference_document_uri=$1
+      AND occurred_at BETWEEN $2::timestamptz - interval '2 seconds' AND $2::timestamptz + interval '15 minutes'
+      AND shopify_group_gid LIKE 'gid://shopify/InventoryAdjustmentGroup/%'
+    LIMIT 2`,
+    [ref, a.created_at],
+  );
+  const missing = a.expired ? 'timeout' : 'waiting';
+  if (!groups.length) return missing;
+  const [g] = groups;
+  if (
+    groups.length !== 1 ||
+    !/^gid:\/\/shopify\/InventoryAdjustmentGroup\/[1-9]\d*$/.test(g.gid) ||
+    g.reason !== 'correction' ||
+    g.app_shopify_id !== '400595615745' ||
+    (r.expectedGroup && r.expectedGroup !== g.gid) ||
+    (correction && g.gid !== correction.group) ||
+    (await read('SELECT 1 FROM adjustments WHERE shopify_group_gid=$1 LIMIT 1', [g.gid])).length
+  )
+    return 'conflict';
+  const lines = await read(
+    `SELECT al.item_id,al.location_id,al.delta,al.qty_before,al.qty_after,
+     i.shopify_inventory_item_gid item,loc.shopify_gid loc FROM adjustment_lines al
+     JOIN items i ON i.id=al.item_id JOIN locations loc ON loc.id=al.location_id
+     WHERE al.adjustment_id=$1`,
+    [a.id],
+  );
+  const ledger = await read(
+    `SELECT item_id,location_id,state,delta,qty_after,attribution,reference_document_uri
+     FROM inventory_ledger WHERE event_id=$1`,
+    [g.id],
+  );
+  if (
+    lines.length !== parts.length * 2 ||
+    ledger.length > lines.length * 2 ||
+    new Set(parts.map((p) => p.item)).size !== parts.length
+  )
+    return 'conflict';
+  for (const part of parts) {
+    if (!part.item || !Number.isSafeInteger(part.moved) || part.moved < 1 || part.moved > part.qty)
+      return 'conflict';
+    const moves = [];
+    for (const [loc, delta] of [
+      [r.from, part.moved],
+      [r.to, -part.moved],
+    ]) {
+      const plan = lines.filter((l) => l.item === part.item && l.loc === loc);
+      const [leg] = plan;
+      if (
+        plan.length !== 1 ||
+        leg.delta !== delta ||
+        !Number.isSafeInteger(leg.qty_before) ||
+        leg.qty_before + delta !== leg.qty_after
+      )
+        return 'conflict';
+      for (const state of ['available', 'on_hand']) {
+        const rows = ledger.filter(
+          (l) => l.item_id === leg.item_id && l.location_id === leg.location_id && l.state === state,
+        );
+        if (!rows.length) return ledger.length < lines.length * 2 ? missing : 'conflict';
+        const [entry] = rows;
+        if (
+          rows.length !== 1 ||
+          entry.attribution !== 'shopifyql' ||
+          entry.reference_document_uri !== ref ||
+          entry.delta !== delta ||
+          !Number.isSafeInteger(entry.qty_after) ||
+          (state === 'available' && entry.qty_after !== leg.qty_after)
+        )
+          return 'conflict';
+      }
+      moves.push({ location: loc === UK ? 'UK' : 'CN', delta, after: leg.qty_after });
+    }
+    part.moves = moves;
+    part.source = 'Stock Track 自动补调';
+  }
+  if ((await manualRows(client, r)).length) return 'conflict';
+  r.verification = {
+    source: 'shopifyql',
+    group: g.gid,
+    ledgerEvent: g.id,
+    occurredAt: g.occurred_at,
+    checkedAt: new Date().toISOString(),
+  };
+  if (correction)
+    r.verification.previous = { issues: r.issues, finishedAt: a.finished_at, sentAt: a.sent_at };
+  r.outcome = 'applied';
+  r.issues = [];
+  if (preview) return r;
+  const adjustment = await client.query(
+    `UPDATE adjustments SET status='applied',applied_at=$2,shopify_group_gid=$3,
+     apply_error=NULL,updated_at=now() WHERE id=$1 AND move_event_id=$4 AND status='applying' AND applied_at IS NULL
+     AND shopify_group_gid IS NULL`,
+    [a.id, g.occurred_at, g.gid, eventId],
+  );
+  const move = await client.query(
+    `UPDATE order_moves SET state='complete',receipt=$2,finished_at=now()
+     WHERE event_id=$1 AND adjustment_id=$3 AND state=$4`,
+    [eventId, r, a.id, a.state],
+  );
+  if (adjustment.rowCount !== 1 || move.rowCount !== 1) throw Error('Move reconciliation changed');
+  return 'verified';
+}

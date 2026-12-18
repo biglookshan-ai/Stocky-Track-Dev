@@ -1545,6 +1545,8 @@ function moveRecord(history) {
         <strong>${state==='complete'?'已完成':state==='review'?'待核对':'处理中'}</strong></div>
       <p><strong>${esc(r.route)}</strong> · ${esc(r.actor)} · ${ukTime(r.at)} · #${esc(event_id)}</p>
       ${r.notes?.length ? `<p><strong>本次调仓说明</strong><br>${r.notes.map(esc).join('<br>')}</p>` : ''}
+      ${r.outcome==='verifying' ? '<p>正在核对 Shopify 调整流水，请勿重复调账。</p>' : ''}
+      ${r.verification?.source==='shopifyql' ? `<p>已核实 Shopify 流水 #${esc(r.verification.ledgerEvent)} · ${ukTime(r.verification.occurredAt)}</p>` : ''}
       ${r.outcome==='stopped' ? '<p>Stock Track 未提交补调</p>' : r.outcome==='unknown' ? '<p>补调结果待确认，请先核对两仓流水</p>' : r.outcome==='rejected' ? '<p>Shopify 已拒绝补调</p>' : ''}
       ${r.issues.length ? `<div class="notice">${r.issues.map(esc).join('<br>')}</div>` : ''}
       ${r.lines.map(line=>`<p><strong>${esc(line.no)}. ${esc(line.title)}</strong> · ${esc(line.source)} ·
