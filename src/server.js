@@ -1,4 +1,5 @@
 import express from 'express';
+import { evidenceRoute } from './order-evidence.js';
 import { startMoves, moveHistory } from './order-moves.js';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -243,6 +244,8 @@ app.get('/healthz', async (req, res) => {
     res.status(500).json({ ok: false, error: e.message });
   }
 });
+
+app.get('/internal/order-evidence/:id/:name', evidenceRoute(q));
 
 // ---- Authenticated API ----
 const api = express.Router();

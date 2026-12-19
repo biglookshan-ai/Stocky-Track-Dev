@@ -11,6 +11,8 @@ webhook 实时层（自算 delta）→ 归因层（订单/退款匹配 + 后续 
 
 - [调仓操作](docs/ORDER-MOVES.md) — 订单改仓核对、旧套装组件补调、整单飞书通知和异常处理
 
+- `src/order-evidence.js` 为 Stock & Dispatch 提供内部只读接口 `GET /internal/order-evidence/:id/:name`。两服务从同一集群 Secret 引用 `STOCK_EVIDENCE_KEY`，密钥不进入扩展。调用方先向 Shopify 确认订单身份和版本。只核对订单扣减、调仓和组件流水，不触发库存修改或重试。流水不完整时返回空证据，调用方不得将它解释为已确认扣减。
+
 - `src/server.js` — Express 入口 + 调度器（webhook 5s / 归因 2min / ShopifyQL 5min / 快照每日）
 - `src/auth-embedded.js` — App Bridge session token → token exchange（同 search-panel）
 - `src/webhooks.js` — HMAC 验证 → 原始落库（幂等）→ 后台处理；订阅注册
