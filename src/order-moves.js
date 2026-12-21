@@ -13,12 +13,16 @@ import {
   readOrder,
   manualRows,
 } from './move-source.js';
-import { baseReceipt, planMove, prepareParts, issue } from './move-plan.js';
+import { UK, baseReceipt, planMove, prepareParts, issue } from './move-plan.js';
+import { sharedMoves, matchesShared } from './move-queue.js';
 import { moveNotice } from './move-notice.js';
 
 const shop = 'cinegearpro.myshopify.com';
 const eligible = `
   SELECT e.id, e.shopify_group_gid, e.occurred_at, e.reference_document_id order_id, e.staff_name,e.app_name,
+    EXISTS (SELECT 1 FROM sync_state WHERE key='order_moves_queue_enabled'
+      AND e.occurred_at > ts) AS queue_enabled,
+    queued.receipt->>'queuedAt' AS queued_at,
     EXISTS (SELECT 1 FROM sync_state WHERE key='order_moves_bidirectional_enabled'
       AND e.occurred_at > ts) AS bidirectional,
     EXISTS (SELECT 1 FROM sync_state WHERE key='order_moves_signed_enabled'
@@ -26,22 +30,26 @@ const eligible = `
     EXISTS (SELECT 1 FROM sync_state WHERE key='order_moves_mixed_enabled'
       AND e.occurred_at > ts) AS mixed_moves
   FROM inventory_events e
+  LEFT JOIN order_moves queued ON queued.group_gid=e.shopify_group_gid
   WHERE e.reason='fulfillment_location_changed' AND e.reference_document_type='Order'
     AND e.shopify_group_gid ~ '^gid://shopify/InventoryAdjustmentGroup/[0-9]+$'
     AND e.reference_document_id ~ '^[0-9]+$'
     AND e.occurred_at > (SELECT ts FROM sync_state WHERE key='order_moves_enabled')
     AND e.occurred_at < now()-interval '3 minutes'
     AND e.recorded_at < now()-interval '45 seconds'
-    AND NOT EXISTS (SELECT 1 FROM order_moves m WHERE m.group_gid=e.shopify_group_gid)
+    AND (queued.event_id IS NULL OR
+      (queued.state='working' AND queued.receipt->>'outcome'='queued' AND queued.adjustment_id IS NULL
+      AND queued.finished_at IS NULL AND queued.event_id=e.id AND queued.order_id=e.reference_document_id))
     AND NOT EXISTS (SELECT 1 FROM order_moves m WHERE m.order_id=e.reference_document_id
-      AND m.state='applying' AND m.finished_at IS NULL)
+      AND m.finished_at IS NULL AND (m.state='applying' OR
+        (m.state='working' AND m.event_id<>e.id AND m.receipt->>'outcome'='queued')))
     AND EXISTS (SELECT 1 FROM sync_state WHERE key='inventory_history_sync'
       AND value->>'running'='false' AND (value->>'cursor')::timestamptz > e.occurred_at+interval '1 minute')
-  ORDER BY e.occurred_at,e.id LIMIT 10`;
+  ORDER BY COALESCE((queued.receipt->>'checkedAt')::timestamptz,e.occurred_at),e.id LIMIT 10`;
 
 // Allocate the regular Stock Track number and both warehouse legs atomically,
 // already locked for application. No editable draft, no second Lark card.
-async function reserve(r, changes, history) {
+async function reserve(r, changes, history, event, proof) {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -57,12 +65,27 @@ async function reserve(r, changes, history) {
       issue(r, '上次调仓记录发生变化，需核对上次补调');
       throw Error('Move history changed');
     }
+    if (proof) {
+      const fresh = await sharedMoves(
+        client,
+        event,
+        r.lines.filter((l) => l.part && l.moved),
+      );
+      if (
+        !fresh.balances ||
+        JSON.stringify(fresh.ids) !== JSON.stringify(proof.ids) ||
+        JSON.stringify([...fresh.balances]) !== JSON.stringify([...proof.balances])
+      ) {
+        issue(r, '共用组件的调仓流水发生变化，请核对两仓');
+        throw Error('Shared adjustment changed');
+      }
+    }
     const conflict = await client.query(
       `
       SELECT 1 FROM adjustment_lines l JOIN adjustments a ON a.id=l.adjustment_id
-      WHERE l.item_id=ANY($1::int[]) AND (a.status='applying' OR a.applied_at >= $2
+      WHERE l.item_id=ANY($1::int[]) AND (a.status='applying' OR (a.applied_at >= $2 AND NOT (a.id=ANY($4::int[])))
         OR (a.move_event_id IS NULL AND a.applied_at >= $3)) LIMIT 1`,
-      [changes.map((c) => c.itemId), r.at, history[0]?.occurred_at ?? r.at],
+      [changes.map((c) => c.itemId), r.at, history[0]?.occurred_at ?? r.at, proof?.ids ?? []],
     );
     // Manual corrections made in Shopify or another app have no Stock Track
     // adjustment number. Check both warehouses, excluding verified prior legs.
@@ -161,13 +184,35 @@ function fallbackLines(r, audit) {
   }
 }
 
+// Only pre-submission work can wait. An allocated number, even with a lost
+// response, is never reclaimable by this path.
+async function deferMove(event, r) {
+  const now = new Date().toISOString();
+  const queuedAt = event.queued_at || now;
+  Object.assign(r, { outcome: 'queued', queuedAt, checkedAt: now });
+  const claim = await q(
+    `UPDATE order_moves m SET receipt=$2
+    WHERE event_id=$1 AND state='working' AND adjustment_id IS NULL AND finished_at IS NULL
+      AND NOT EXISTS (SELECT FROM adjustments a WHERE a.move_event_id=m.event_id)`,
+    [event.id, r],
+  );
+  if (!claim.rowCount) throw Error('Move already submitted');
+  return r;
+}
+
 export async function processMove(ctx, event, io = {}) {
   if (ctx.shop !== shop) throw Error('Unexpected shop');
   let r = baseReceipt(event);
   const claim = await q(
     `INSERT INTO order_moves(event_id,group_gid,order_id,state,receipt)
-     VALUES ($1,$2,$3,'working',$4) ON CONFLICT DO NOTHING RETURNING event_id`,
-    [event.id, event.shopify_group_gid, event.order_id, r],
+     VALUES ($1,$2,$3,'working',$4) ON CONFLICT (event_id) DO UPDATE SET receipt=excluded.receipt
+     WHERE $5 AND order_moves.state='working' AND order_moves.receipt->>'outcome'='queued'
+       AND order_moves.receipt->>'queuedAt'=$6 AND order_moves.adjustment_id IS NULL
+       AND order_moves.order_id=excluded.order_id AND order_moves.group_gid=excluded.group_gid
+       AND order_moves.finished_at IS NULL AND order_moves.send_started_at IS NULL
+       AND NOT EXISTS (SELECT FROM adjustments WHERE move_event_id=$1)
+     RETURNING event_id`,
+    [event.id, event.shopify_group_gid, event.order_id, r, event.queue_enabled === true, event.queued_at],
   );
   if (!claim.rowCount) return;
   let audit = [];
@@ -193,12 +238,33 @@ export async function processMove(ctx, event, io = {}) {
       if (Date.now() - new Date(r.at) > 3600000 || +new Date(r.at) > Date.now())
         issue(r, '调仓超过一小时或时间异常');
       if (!r.issues.length) {
+        const proof = event.queue_enabled ? await sharedMoves(pool, event, parts) : null;
+        if (proof?.wait) return await deferMove(event, r);
+        if (proof?.conflict) {
+          issue(r, '共用组件存在未核实或其他库存调整，请核对两仓');
+          await finish(r);
+          return r;
+        }
         const levels = await (io.readLevels || readLevels)(
           ctx,
           parts.map((l) => l.variantId),
         );
         const cached = await readCached(parts.map((l) => l.item));
-        const changes = prepareParts(r, levels, cached);
+        if (proof?.ids.length) {
+          // Require both live levels and the local projection to catch up.
+          for (const part of parts) {
+            const v = levels.find((x) => x?.id === part.variantId);
+            for (const loc of [r.from, r.to]) {
+              const verified = proof.balances.get(part.item + ':' + loc);
+              if (!verified) continue;
+              const level = loc === UK ? v?.inventoryItem?.uk : v?.inventoryItem?.cn;
+              const row = cached.find((x) => x.item === part.item && x.loc === loc);
+              if (!matchesShared(verified, level, row)) return await deferMove(event, r);
+            }
+          }
+          r.verifiedPriorAdjustments = proof.ids;
+        }
+        const changes = prepareParts(r, levels, cached, proof?.balances);
         // A late arrival from before rollout keeps its original write policy.
         if (
           event.signed_moves !== true &&
@@ -216,7 +282,7 @@ export async function processMove(ctx, event, io = {}) {
             issue(r, '核对期间订单或调仓流水有更新，请检查最后一次改仓');
             throw Error('Order changed');
           }
-          const adjustment = await reserve(r, changes, history);
+          const adjustment = await reserve(r, changes, history, event, proof);
           r.adjustments.push(adjustment.number);
           r.outcome = 'unknown';
           const result = await applyAdjustment({
@@ -331,7 +397,8 @@ export async function runMoves(io = {}) {
     // here survived a crash. Do not reissue the mutation, even on pod restart.
     const stranded =
       await q(`SELECT m.receipt,a.display_number,a.status,a.reference_document_uri FROM order_moves m
-      LEFT JOIN adjustments a ON a.id=m.adjustment_id WHERE finished_at IS NULL AND m.receipt->>'outcome' IS DISTINCT FROM 'verifying'`);
+      LEFT JOIN adjustments a ON a.id=m.adjustment_id WHERE finished_at IS NULL AND m.receipt->>'outcome' IS DISTINCT FROM 'verifying'
+      AND NOT (m.state='working' AND m.adjustment_id IS NULL AND COALESCE(m.receipt->>'outcome','')='queued')`);
     for (const { receipt, display_number, status, reference_document_uri } of stranded.rows) {
       if (display_number && status === 'applying' && reference_document_uri && !receipt.issues.length) {
         receipt.adjustments = [display_number];
@@ -351,6 +418,17 @@ export async function runMoves(io = {}) {
       await finish(receipt);
     }
     await verifyPending();
+    // Expire waiting orders even if the ShopifyQL cursor has stopped. Only
+    // unsubmitted requests are eligible, never an ambiguous in-flight write.
+    const expired = await q(`SELECT receipt FROM order_moves m
+      WHERE state='working' AND adjustment_id IS NULL AND finished_at IS NULL
+      AND receipt->>'outcome'='queued' AND (receipt->>'queuedAt')::timestamptz <= now()-interval '15 minutes'
+      AND NOT EXISTS (SELECT FROM adjustments a WHERE a.move_event_id=m.event_id)`);
+    for (const { receipt } of expired.rows) {
+      issue(receipt, '共用组件的调仓流水未能及时核实，请核对两仓');
+      receipt.outcome = 'stopped';
+      await finish(receipt);
+    }
     const config = io.config || (await loadLarkConfig());
     if (!config.settings.enabled || !config.webhookUrl) return;
     for (const event of (await q(eligible)).rows) await processMove(ctx, event, io);
@@ -371,6 +449,9 @@ export async function startMoves() {
   );
   await q(
     "INSERT INTO sync_state(key,value,ts) VALUES ('order_moves_mixed_enabled','{}',now()) ON CONFLICT DO NOTHING",
+  );
+  await q(
+    "INSERT INTO sync_state(key,value,ts) VALUES ('order_moves_queue_enabled','{}',now()) ON CONFLICT DO NOTHING",
   );
   const tick = () =>
     runMoves().catch((e) => console.error('[order-move] scheduler', e.code || 'unavailable'));

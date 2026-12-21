@@ -660,7 +660,7 @@ export function planMove(event, order, audit, history = []) {
   return r;
 }
 
-export function prepareParts(r, variants, locations) {
+export function prepareParts(r, variants, locations, verified = new Map()) {
   const changes = [];
   for (const part of r.lines.filter((x) => x.part && x.moved)) {
     const v = variants.find((x) => x?.id === part.variantId);
@@ -699,7 +699,9 @@ export function prepareParts(r, variants, locations) {
         !Number.isInteger(onHand) ||
         before !== cached.available ||
         onHand !== cached.on_hand ||
-        (!direct?.moved && !(+new Date(level.updatedAt) < +new Date(r.at)))
+        (!direct?.moved &&
+          !(+new Date(level.updatedAt) < +new Date(r.at)) &&
+          !verified.has(part.item + ':' + loc))
       ) {
         lineIssue(r, part, '组件仓位未启用、库存已变动或两端数据不一致');
         continue;

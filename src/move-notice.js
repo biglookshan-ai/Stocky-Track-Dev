@@ -87,6 +87,12 @@ const reasons = {
   '组件编号、库存跟踪或嵌套关系异常': 'Check the component ID, tracking status and nested kits.',
   '另售组件的两仓余额或更新时间与 Shopify 调仓流水不一致':
     'The separate item balance or timestamp differs from the Shopify move.',
+  '共用组件的调仓流水发生变化，请核对两仓':
+    'Shared component history changed during verification. Check both warehouses.',
+  '共用组件的调仓流水未能及时核实，请核对两仓':
+    'Shared component verification timed out. Check both warehouses.',
+  '共用组件存在未核实或其他库存调整，请核对两仓':
+    'A shared component has an unverified or unrelated adjustment. Check both warehouses.',
   '组件仓位未启用、库存已变动或两端数据不一致':
     'The warehouse is inactive or the stock records have changed.',
   组件变动重复或数量超过单次限制: 'Duplicate component changes or too many adjustments in one request.',

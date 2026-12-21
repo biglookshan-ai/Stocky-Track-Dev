@@ -507,7 +507,7 @@ test('isolated PostgreSQL move lifecycle', { skip: !process.env.MOVE_TEST_SOCKET
     await q('DELETE FROM adjustments');
     await q('DELETE FROM order_moves');
     // Don't leave an orphaned manual event from the previous simulated run.
-    await q('DELETE FROM inventory_ledger WHERE event_id NOT IN (101,102,103)');
+    await q('DELETE FROM inventory_ledger WHERE event_id IS NULL OR event_id NOT IN (101,102,103)');
     await q('DELETE FROM inventory_events WHERE id NOT IN (101,102,103)');
     await q('UPDATE current_levels SET available=4,on_hand=5');
     sent.length = 0;
@@ -747,6 +747,287 @@ test('isolated PostgreSQL move lifecycle', { skip: !process.env.MOVE_TEST_SOCKET
     assert.equal(sent.length, 1);
     assert.match(sent[0].card.header.title.content, /Needs review/);
   });
+
+  // Two different orders placed before a pair of warehouse moves 30s apart.
+  // Only component 3 is shared. Simulate a missing immediate balance, then
+  // ShopifyQL and webhook projections arriving on separate scheduler ticks.
+  for (const mode of [
+    'queue',
+    'immediate',
+    'timeout',
+    'manual',
+    'changed',
+    'cancelled',
+    'stale',
+    'wrong physical',
+    'rejected prior',
+    'old policy',
+    'late manual',
+    'third order',
+    'unrelated',
+    'duplicate group',
+    'out of order',
+    'missing ledger',
+    'late timeout',
+    'same second',
+  ]) {
+    await t.test('shared component across orders · ' + mode, async () => {
+      await resetCase();
+      await q('UPDATE inventory_events SET occurred_at=$1 WHERE id=103', [f.event.occurred_at]);
+      await q(
+        "INSERT INTO sync_state(key,value,ts) VALUES ('order_moves_queue_enabled','{}',now()-interval '1 hour') ON CONFLICT(key) DO UPDATE SET ts=excluded.ts",
+      );
+      if (mode === 'old policy')
+        await q("UPDATE sync_state SET ts=now() WHERE key='order_moves_queue_enabled'");
+      await q(
+        "INSERT INTO items(id,sku,shopify_variant_gid,shopify_inventory_item_gid) VALUES (5,'P5',$1,$2) ON CONFLICT DO NOTHING",
+        [variant(5), item(5)],
+      );
+      await q(
+        'INSERT INTO current_levels(item_id,location_id,available,on_hand) VALUES (5,1,4,5),(5,2,4,5) ON CONFLICT DO NOTHING',
+      );
+      const other = structuredClone(f.order);
+      other.id = gid('Order', 43);
+      other.name = '#CGP900001';
+      other.kits.jsonValue[1].variant_id = 5;
+      other.kits.jsonValue[1].sku = 'P5';
+      other.lineItems.nodes[1].variant.recipe.jsonValue[1].variant_id = 5;
+      other.lineItems.nodes[1].variant.recipe.jsonValue[1].sku = 'P5';
+      other.events.nodes[0].createdAt = new Date(
+        Date.parse(f.event.occurred_at) + (mode === 'same second' ? 0 : 30000),
+      ).toISOString();
+      if (mode === 'unrelated') {
+        await q(
+          "INSERT INTO items(id,sku,shopify_variant_gid,shopify_inventory_item_gid) VALUES (6,'P6',$1,$2) ON CONFLICT DO NOTHING",
+          [variant(6), item(6)],
+        );
+        await q(
+          'INSERT INTO current_levels(item_id,location_id,available,on_hand) VALUES (6,1,4,5),(6,2,4,5) ON CONFLICT DO NOTHING',
+        );
+        for (const a of [other.kits.jsonValue[0], other.lineItems.nodes[1].variant.recipe.jsonValue[0]]) {
+          a.variant_id = 6;
+          a.sku = 'P6';
+        }
+      }
+      const orders = { 42: f.order, 43: other };
+      if (mode === 'third order') {
+        orders['44'] = structuredClone(other);
+        orders['44'].id = gid('Order', 44);
+        orders['44'].name = '#CGP900002';
+        orders['44'].events.nodes[0].createdAt = new Date(
+          Date.parse(f.event.occurred_at) + 31000,
+        ).toISOString();
+      }
+      for (const oid of Object.keys(orders).slice(1)) {
+        const offset = (Number(oid) - 42) * 100;
+        await q(
+          `INSERT INTO inventory_events(id,shopify_group_gid,occurred_at,reason,app_shopify_id,reference_document_type,reference_document_id,recorded_at)
+          SELECT id+$1,'gid://shopify/InventoryAdjustmentGroup/'||(id+$1),CASE WHEN id=103 THEN $2 ELSE occurred_at END,reason,app_shopify_id,'Order',$3,recorded_at
+          FROM inventory_events WHERE id IN (101,102,103)`,
+          [offset, orders[oid].events.nodes[0].createdAt, oid],
+        );
+        await q(
+          `INSERT INTO inventory_ledger(item_id,location_id,state,delta,qty_after,occurred_at,source_type,attribution,event_id)
+          SELECT CASE WHEN item_id=4 THEN 5 ELSE item_id END,location_id,state,delta,qty_after,
+          CASE WHEN event_id=103 THEN $2 ELSE occurred_at END,'order','shopifyql',event_id+$1
+          FROM inventory_ledger WHERE event_id IN (101,102,103)`,
+          [offset, orders[oid].events.nodes[0].createdAt],
+        );
+      }
+      if (mode === 'unrelated')
+        await q('UPDATE inventory_ledger SET item_id=6 WHERE event_id=202 AND item_id=3');
+      const levels = structuredClone(f.variants);
+      const extra = structuredClone(levels[1]);
+      extra.id = variant(5);
+      extra.sku = 'P5';
+      extra.inventoryItem.id = item(5);
+      levels.push(extra);
+      if (mode === 'unrelated') {
+        const part = structuredClone(levels[0]);
+        part.id = variant(6);
+        part.sku = 'P6';
+        part.inventoryItem.id = item(6);
+        levels.push(part);
+      }
+      const changes = [];
+      const api = {
+        ...io,
+        readOrder: async (_, id) => orders[id],
+        readLevels: async () => levels,
+        request: async (_, mutation, { input, idempotencyKey }) => {
+          writes++;
+          changes.push({ key: idempotencyKey, lines: input.changes });
+          return {
+            inventoryAdjustQuantities: {
+              userErrors: [],
+              inventoryAdjustmentGroup: {
+                id: gid('InventoryAdjustmentGroup', 800 + writes),
+                createdAt: new Date(),
+                changes: input.changes.map((c) => ({
+                  name: 'available',
+                  item: { id: c.inventoryItemId },
+                  location: { id: c.locationId },
+                  delta: c.delta,
+                  quantityAfterChange:
+                    mode === 'immediate' || writes > 1 ? c.changeFromQuantity + c.delta : null,
+                })),
+              },
+            },
+          };
+        },
+      };
+      await runMoves(api);
+      if (mode === 'unrelated') {
+        assert.equal(writes, 2);
+        assert.equal((await moveHistory(103)).moves[0].state, 'applying');
+        assert.equal((await moveHistory(203)).moves[0].state, 'complete');
+        return;
+      }
+      assert.equal(writes, 1);
+      const second = async () => (await moveHistory(203)).moves[0];
+      if (mode === 'old policy') {
+        assert.equal((await second()).state, 'review');
+        return;
+      }
+      assert.equal(
+        (await second()).receipt.outcome,
+        'queued',
+        JSON.stringify((await second()).receipt.issues),
+      );
+      assert.equal((await second()).adjustment_id, null);
+      await runMoves(api);
+      assert.equal(writes, 1);
+      if (mode === 'timeout') {
+        await q(
+          `UPDATE order_moves SET receipt=jsonb_set(receipt,'{queuedAt}',to_jsonb(now()-interval '16 minutes')) WHERE event_id=203`,
+        );
+        await runMoves(api);
+        await runMoves(api);
+        assert.equal((await second()).state, 'review');
+        assert.equal(sent.length, 1);
+        assert.match(JSON.stringify(sent[0]), /timed out/);
+        assert.equal(writes, 1);
+        return;
+      }
+      async function sync(number, immediate) {
+        const a = (await q('SELECT * FROM adjustments WHERE number=$1', [number])).rows[0];
+        const group = gid('InventoryAdjustmentGroup', 800 + number);
+        if (!immediate)
+          await q(
+            `INSERT INTO inventory_events(shopify_group_gid,occurred_at,reason,app_shopify_id,reference_document_uri)
+            VALUES ($1,now(),'correction','400595615745',$2)`,
+            [group, a.reference_document_uri],
+          );
+        const e = (await q('SELECT * FROM inventory_events WHERE shopify_group_gid=$1', [group])).rows[0];
+        const timestamp = new Date(+e.occurred_at + 3000);
+        if (immediate)
+          await q("UPDATE inventory_ledger SET attribution='shopifyql' WHERE event_id=$1", [e.id]);
+        for (const c of changes[number - 1].lines) {
+          const level = levels.find((x) => x.inventoryItem.id === c.inventoryItemId).inventoryItem[
+            c.locationId === UK ? 'uk' : 'cn'
+          ];
+          level.updatedAt = timestamp;
+          for (const v of level.quantities) v.quantity += c.delta;
+          await q('UPDATE current_levels SET available=$3,on_hand=$4 WHERE item_id=$1 AND location_id=$2', [
+            c.inventoryItemId.split('/').pop(),
+            c.locationId === UK ? 1 : 2,
+            level.quantities[0].quantity,
+            level.quantities[1].quantity,
+          ]);
+        }
+        for (const state of immediate ? ['on_hand'] : ['available', 'on_hand'])
+          await q(
+            `INSERT INTO inventory_ledger(item_id,location_id,state,delta,qty_after,occurred_at,source_type,attribution,event_id,reference_document_uri)
+            SELECT item_id,location_id,$2,delta,qty_after+CASE WHEN $2='on_hand' THEN 1 ELSE 0 END,$3,'external_app','shopifyql',$4,$5
+            FROM adjustment_lines WHERE adjustment_id=$1`,
+            [a.id, state, timestamp, e.id, a.reference_document_uri],
+          );
+        return e;
+      }
+      const e = await sync(1, mode === 'immediate');
+      const manual = () =>
+        q(`INSERT INTO inventory_ledger(item_id,location_id,state,delta,qty_after,occurred_at,source_type,attribution)
+        VALUES(3,1,'available',1,6,now(),'admin_manual','shopifyql')`);
+      if (mode === 'manual') await manual();
+      if (mode === 'late timeout')
+        await q(
+          "UPDATE order_moves SET receipt=jsonb_set(receipt,'{queuedAt}',to_jsonb(now()-interval '16 minutes')) WHERE event_id=203",
+        );
+      if (mode === 'out of order') await q('UPDATE inventory_events SET occurred_at=now() WHERE id=103');
+      if (mode === 'duplicate group')
+        await q(
+          "INSERT INTO inventory_events(shopify_group_gid,occurred_at,reason,app_shopify_id,reference_document_uri) VALUES($1,now(),'correction','400595615745',$2)",
+          [gid('InventoryAdjustmentGroup', 998), e.reference_document_uri],
+        );
+      if (mode === 'missing ledger')
+        await q("DELETE FROM inventory_ledger WHERE event_id=$1 AND state='on_hand'", [e.id]);
+      if (mode === 'late manual') {
+        let call = 0;
+        api.readOrder = async (_, id) => {
+          if (++call === 2) await manual();
+          return orders[id];
+        };
+      }
+      if (mode === 'cancelled') other.cancelledAt = before(0);
+      if (mode === 'rejected prior')
+        await q("UPDATE inventory_ledger SET delta=delta+1 WHERE event_id=$1 AND state='on_hand'", [e.id]);
+      if (mode === 'wrong physical')
+        await q("UPDATE inventory_ledger SET qty_after=999 WHERE event_id=$1 AND state='on_hand'", [e.id]);
+      if (mode === 'stale') await q('UPDATE current_levels SET available=4 WHERE item_id=3');
+      if (mode === 'changed') levels[0].inventoryItem.uk.updatedAt = new Date(+e.occurred_at + 20000);
+      await Promise.all([runMoves(api), runMoves(api)]);
+      if (['changed', 'wrong physical', 'stale', 'missing ledger'].includes(mode)) {
+        assert.equal((await second()).receipt.outcome, 'queued');
+        assert.equal(writes, 1);
+        if (mode !== 'stale') return;
+        await q(
+          'UPDATE current_levels SET available=CASE WHEN location_id=1 THEN 5 ELSE 3 END WHERE item_id=3',
+        );
+      }
+      await runMoves(api);
+      if (
+        [
+          'manual',
+          'cancelled',
+          'rejected prior',
+          'late manual',
+          'late timeout',
+          'duplicate group',
+          'out of order',
+        ].includes(mode)
+      ) {
+        assert.equal(writes, 1);
+        assert.equal((await second()).state, 'review');
+        return;
+      }
+      assert.equal(writes, 2, JSON.stringify((await second()).receipt.issues));
+      assert.equal((await second()).state, 'complete');
+      assert.equal(sent.length, 2);
+      assert.notEqual(changes[0].key, changes[1].key);
+      assert.deepEqual(
+        changes[1].lines.map((c) => [c.inventoryItemId, c.changeFromQuantity, c.delta]),
+        [
+          [item(3), 5, 1],
+          [item(3), 3, -1],
+          [item(5), 4, 2],
+          [item(5), 4, -2],
+        ],
+      );
+      if (mode === 'third order') {
+        assert.equal((await moveHistory(303)).moves[0].receipt.outcome, 'queued');
+        await sync(2, true);
+        await runMoves(api);
+        await runMoves(api);
+        assert.equal(writes, 3, JSON.stringify((await moveHistory(303)).moves[0].receipt));
+        assert.equal(sent.length, 3);
+        assert.deepEqual(
+          changes[2].lines.map((c) => c.changeFromQuantity),
+          [6, 2, 6, 2],
+        );
+      }
+    });
+  }
+  await q("DELETE FROM sync_state WHERE key='order_moves_queue_enabled'");
 
   // Each journey starts with a two-unit gift and a kit containing 1 + 2 parts.
   // The fake Shopify endpoint applies exactly the quantities requested. Persist
