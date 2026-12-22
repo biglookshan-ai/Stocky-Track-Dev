@@ -13,7 +13,8 @@ import {
   readOrder,
   manualRows,
 } from './move-source.js';
-import { UK, baseReceipt, planMove, prepareParts, issue } from './move-plan.js';
+import { historyReadDelay, runHistorySync } from './inventory-history.js';
+import { UK, CN, baseReceipt, planMove, prepareParts, issue } from './move-plan.js';
 import { sharedMoves, matchesShared } from './move-queue.js';
 import { moveNotice } from './move-notice.js';
 
@@ -23,6 +24,7 @@ const eligible = `
     EXISTS (SELECT 1 FROM sync_state WHERE key='order_moves_queue_enabled'
       AND e.occurred_at > ts) AS queue_enabled,
     queued.receipt->>'queuedAt' AS queued_at,
+    fast.key IS NOT NULL AND e.occurred_at > now()-interval '110 seconds' AS early,
     EXISTS (SELECT 1 FROM sync_state WHERE key='order_moves_bidirectional_enabled'
       AND e.occurred_at > ts) AS bidirectional,
     EXISTS (SELECT 1 FROM sync_state WHERE key='order_moves_signed_enabled'
@@ -30,21 +32,34 @@ const eligible = `
     EXISTS (SELECT 1 FROM sync_state WHERE key='order_moves_mixed_enabled'
       AND e.occurred_at > ts) AS mixed_moves
   FROM inventory_events e
+  LEFT JOIN sync_state fast ON fast.key='order_moves_fast_enabled' AND e.occurred_at > fast.ts
   LEFT JOIN order_moves queued ON queued.group_gid=e.shopify_group_gid
   WHERE e.reason='fulfillment_location_changed' AND e.reference_document_type='Order'
     AND e.shopify_group_gid ~ '^gid://shopify/InventoryAdjustmentGroup/[0-9]+$'
     AND e.reference_document_id ~ '^[0-9]+$'
     AND e.occurred_at > (SELECT ts FROM sync_state WHERE key='order_moves_enabled')
-    AND e.occurred_at < now()-interval '3 minutes'
-    AND e.recorded_at < now()-interval '45 seconds'
+    AND (
+      (fast.key IS NOT NULL AND e.occurred_at < now()-interval '12 seconds'
+       AND EXISTS (SELECT FROM sync_state h
+         WHERE h.key IN ('inventory_move_history','inventory_history_sync')
+           AND h.value->>'running'='false' AND h.ts >= e.recorded_at
+           AND (h.value->>'start')::timestamptz <= e.occurred_at
+           AND (h.value->>'cursor')::timestamptz >= e.occurred_at+interval '10 seconds'))
+      OR (e.occurred_at < now()-interval '3 minutes'
+        AND e.recorded_at < now()-interval '45 seconds'
+        AND EXISTS (SELECT FROM sync_state WHERE key='inventory_history_sync'
+          AND value->>'running'='false' AND (value->>'cursor')::timestamptz > e.occurred_at+interval '1 minute'))
+    )
     AND (queued.event_id IS NULL OR
       (queued.state='working' AND queued.receipt->>'outcome'='queued' AND queued.adjustment_id IS NULL
       AND queued.finished_at IS NULL AND queued.event_id=e.id AND queued.order_id=e.reference_document_id))
+    AND (fast.key IS NULL OR queued.event_id IS NULL
+      OR (queued.receipt->>'checkedAt')::timestamptz < now()-interval '16 seconds'
+      OR EXISTS (SELECT FROM sync_state h WHERE h.key IN ('inventory_move_history','inventory_history_sync')
+        AND h.value->>'running'='false' AND h.ts > (queued.receipt->>'checkedAt')::timestamptz))
     AND NOT EXISTS (SELECT 1 FROM order_moves m WHERE m.order_id=e.reference_document_id
       AND m.finished_at IS NULL AND (m.state='applying' OR
         (m.state='working' AND m.event_id<>e.id AND m.receipt->>'outcome'='queued')))
-    AND EXISTS (SELECT 1 FROM sync_state WHERE key='inventory_history_sync'
-      AND value->>'running'='false' AND (value->>'cursor')::timestamptz > e.occurred_at+interval '1 minute')
   ORDER BY COALESCE((queued.receipt->>'checkedAt')::timestamptz,e.occurred_at),e.id LIMIT 10`;
 
 // Allocate the regular Stock Track number and both warehouse legs atomically,
@@ -234,6 +249,27 @@ export async function processMove(ctx, event, io = {}) {
             '，本次仅移动独立行',
         );
     }
+    // Shopify sometimes publishes only one side of an order or the bundle
+    // purchase first. Wait for those rows without reserving any adjustment.
+    if (
+      event.early &&
+      event.queue_enabled &&
+      r.issues.length &&
+      r.issues.every((reason) =>
+        [
+          '订单行重复或两仓占用流水不完整',
+          '订单时间线与调仓流水不唯一或不一致',
+          '套装原始订单占用不匹配',
+          '未确认 Bundles.app 在原发货仓的组件扣减',
+          '未核实另售组件的 Shopify 原始占用',
+          '调仓仓库不完整或不属于 UK 与 CN',
+          '调仓流水与订单商品不匹配',
+        ].includes(reason),
+      )
+    ) {
+      r.waitingHistory = true;
+      return await deferMove(event, r);
+    }
     if (parts.length) {
       if (Date.now() - new Date(r.at) > 3600000 || +new Date(r.at) > Date.now())
         issue(r, '调仓超过一小时或时间异常');
@@ -345,7 +381,19 @@ async function notify(config, send) {
     if (!claimed.rowCount) continue;
     try {
       await send({ webhookUrl: config.webhookUrl, secret: config.secret, payload });
-      await q('UPDATE order_moves SET sent_at=now() WHERE event_id=$1', [row.event_id]);
+      const result = await q(
+        `UPDATE order_moves m SET sent_at=now()
+        FROM inventory_events e WHERE m.event_id=$1 AND m.event_id=e.id
+        RETURNING ceil(extract(epoch FROM (m.sent_at-e.occurred_at)))::int AS seconds`,
+        [row.event_id],
+      );
+      console.log(
+        '[order-move] notified',
+        row.event_id,
+        row.receipt.outcome,
+        result.rows[0]?.seconds,
+        'seconds',
+      );
     } catch {
       await q("UPDATE order_moves SET send_error='Lark delivery unconfirmed' WHERE event_id=$1", [
         row.event_id,
@@ -425,15 +473,85 @@ export async function runMoves(io = {}) {
       AND receipt->>'outcome'='queued' AND (receipt->>'queuedAt')::timestamptz <= now()-interval '15 minutes'
       AND NOT EXISTS (SELECT FROM adjustments a WHERE a.move_event_id=m.event_id)`);
     for (const { receipt } of expired.rows) {
-      issue(receipt, '共用组件的调仓流水未能及时核实，请核对两仓');
+      if (!receipt.waitingHistory) issue(receipt, '共用组件的调仓流水未能及时核实，请核对两仓');
       receipt.outcome = 'stopped';
       await finish(receipt);
     }
     const config = io.config || (await loadLarkConfig());
     if (!config.settings.enabled || !config.webhookUrl) return;
-    for (const event of (await q(eligible)).rows) await processMove(ctx, event, io);
-    await notify(config, io.send || postLarkMessage);
+    // Do not make already verified moves wait behind another order's API calls.
+    const send = io.send || postLarkMessage;
+    await notify(config, send);
+    for (const event of (await q(eligible)).rows) {
+      const receipt = await processMove(ctx, event, io);
+      if (receipt && !['queued', 'verifying'].includes(receipt.outcome)) await notify(config, send);
+    }
   });
+}
+
+// A pair of level changes is a wake-up signal only. A webhook can never
+// create an order_moves row, authorize a write or confirm an adjustment.
+export async function needsMoveScan() {
+  const {
+    rows: [row],
+  } = await q(
+    `
+    SELECT EXISTS (
+      SELECT FROM inventory_ledger l JOIN locations o ON o.id=l.location_id
+      WHERE l.occurred_at > GREATEST(s.ts,now()-interval '3 minutes')
+        AND l.state='available' AND o.shopify_gid IN ($1,$2)
+      GROUP BY l.item_id
+      HAVING count(DISTINCT o.shopify_gid)=2 AND bool_or(l.attribution IN ('pending','matched'))
+    ) OR EXISTS (
+      SELECT FROM inventory_events e LEFT JOIN order_moves m ON m.event_id=e.id
+      WHERE e.reason='fulfillment_location_changed' AND e.reference_document_type='Order'
+        AND e.occurred_at > s.ts AND e.occurred_at > now()-interval '1 hour'
+        AND m.finished_at IS NULL
+    ) AS hot
+    FROM sync_state s WHERE s.key='order_moves_fast_enabled'`,
+    [UK, CN],
+  );
+  return row?.hot === true;
+}
+
+// The same advisory lock as regular history prevents a move seeing half an
+// import. A busy lock does not consume either the scan or the next dispatch.
+export function moveScheduler({
+  now = Date.now,
+  hot = needsMoveScan,
+  readDelay = historyReadDelay,
+  sync = async () => runHistorySync(await offlineCtx(), { recentMoves: true }),
+  dispatch = runMoves,
+  lock = withLock,
+} = {}) {
+  let nextIdle = 0,
+    nextScan = 0,
+    busy = false;
+  return async () => {
+    if (busy) return;
+    busy = true;
+    try {
+      const active = await hot();
+      if (!active && now() < nextIdle) return;
+      await lock('shopify-heavy', 0, async () => {
+        // Allow a little scheduling drift. queryWindow waits out the exact
+        // remainder before contacting Shopify, including across regular scans.
+        if (active && now() + 500 >= nextScan && readDelay() <= 500) {
+          nextScan = now() + 16000;
+          try {
+            await sync();
+          } catch (err) {
+            // Existing verified receipts and timeouts must still progress.
+            console.error('[order-move] history', err.code || 'unavailable');
+          }
+        }
+        await dispatch();
+        nextIdle = now() + 60000;
+      });
+    } finally {
+      busy = false;
+    }
+  };
 }
 
 export async function startMoves() {
@@ -453,10 +571,13 @@ export async function startMoves() {
   await q(
     "INSERT INTO sync_state(key,value,ts) VALUES ('order_moves_queue_enabled','{}',now()) ON CONFLICT DO NOTHING",
   );
-  const tick = () =>
-    runMoves().catch((e) => console.error('[order-move] scheduler', e.code || 'unavailable'));
+  await q(
+    "INSERT INTO sync_state(key,value,ts) VALUES ('order_moves_fast_enabled','{}',now()) ON CONFLICT DO NOTHING",
+  );
+  const run = moveScheduler();
+  const tick = () => run().catch((e) => console.error('[order-move] scheduler', e.code || 'unavailable'));
   console.log('[order-move] enabled for new events');
-  setInterval(tick, 60000);
+  setInterval(tick, 4000);
   await tick();
 }
 

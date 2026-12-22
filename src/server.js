@@ -28,6 +28,7 @@ import { runStockyImport, undoStockyImport } from './import-stocky.js';
 import {
   groupAuditEvents,
   mergeNearbyProvisionalEvents,
+  historyReadDelay,
   runHistorySync,
 } from './inventory-history.js';
 import {
@@ -1777,13 +1778,16 @@ function startScheduler() {
     const now = Date.now();
     const kicked = historyKickPending && now - lastHistoryRunAt > 60 * 1000;
     const periodic = now - lastHistoryRunAt > 5 * 60 * 1000;
-    if (!kicked && !periodic) return;
-    historyKickPending = false;
-    lastHistoryRunAt = now;
-    withLock('shopify-heavy', 15 * 60 * 1000,
-      async () => runHistorySync(await offlineCtx(), { days: 2 }))
-      .catch((e) => console.error('[sched] inventory history:', e.message));
-  }, 30 * 1000);
+    // Reserve the next read for the periodic audit even in sustained move traffic.
+    if ((!kicked && !periodic) || historyReadDelay() > (periodic ? 5000 : 0)) return;
+    withLock('shopify-heavy', 15 * 60 * 1000, async () => {
+      // Don't consume a webhook kick if a short move scan held the lock.
+      if (historyReadDelay() > (periodic ? 5000 : 0)) return;
+      historyKickPending = false;
+      lastHistoryRunAt = Date.now();
+      await runHistorySync(await offlineCtx(), { days: 2 });
+    }).catch((e) => console.error('[sched] inventory history:', e.message));
+  }, 5000);
   setInterval(async () => {
     try {
       const hour = Number(process.env.SNAPSHOT_HOUR ?? 3);

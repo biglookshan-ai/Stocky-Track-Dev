@@ -171,7 +171,17 @@ function parseRows(response) {
   return result.tableData?.rows || [];
 }
 
+// All history callers share shopify-heavy. Pace request starts across jobs
+// and recursive splits, without sleeping on a response we already received.
+let nextHistoryRead = 0;
+export function historyReadDelay() {
+  return Math.max(0, nextHistoryRead - Date.now());
+}
+
 async function queryWindow(ctx, start, end, depth = 0) {
+  const wait = historyReadDelay();
+  if (wait) await delay(wait);
+  nextHistoryRead = Date.now() + SHOPIFYQL_PACE_MS;
   const data = await graphql(ctx, `
     query($query: String!) {
       shopifyqlQuery(query: $query) {
@@ -180,9 +190,6 @@ async function queryWindow(ctx, start, end, depth = 0) {
       }
   }`, { query: buildHistoryQuery(start, end) });
   const rows = parseRows(data);
-  // A history query costs about 231 points against a 1,000-point minute
-  // window. Proactive pacing is more reliable than repeatedly hitting 429.
-  if (SHOPIFYQL_PACE_MS > 0) await delay(SHOPIFYQL_PACE_MS);
   if (rows.length < MAX_ROWS) return rows;
   const startMs = +new Date(start);
   const endMs = +new Date(end);
@@ -631,18 +638,21 @@ export async function mergeNearbyProvisionalEvents() {
 }
 
 export async function runHistorySync(ctx, {
-  since = null, until = null, days = 2, incremental = true,
+  since = null, until = null, days = 2, incremental = true, recentMoves = false,
 } = {}) {
-  const stateKey = incremental ? 'inventory_history_sync' : 'inventory_history_backfill';
+  // A short scan must never mark the two-day audit or a backfill as complete.
+  if (recentMoves && (!incremental || since || until)) throw Error('invalid move history window');
+  const stateKey = recentMoves ? 'inventory_move_history' :
+    incremental ? 'inventory_history_sync' : 'inventory_history_backfill';
   const state = await getState(stateKey);
   const end = until ? new Date(until) : new Date();
-  const defaultStart = new Date(+end - days * 86400000);
+  const defaultStart = new Date(+end - (recentMoves ? 15 * 60000 : days * 86400000));
   const requestedStart = since ? new Date(since) : defaultStart;
   if (!Number.isFinite(+requestedStart) || !Number.isFinite(+end) || requestedStart >= end) {
     throw new Error('invalid inventory history date range');
   }
 
-  const mode = incremental ? 'incremental' : 'backfill';
+  const mode = recentMoves ? 'moves' : incremental ? 'incremental' : 'backfill';
   const direction = incremental ? 'forward' : 'backward';
   // Incremental runs replay the last two days because ShopifyQL reporting can
   // trail the realtime webhook by hours. External change IDs keep this
@@ -687,7 +697,7 @@ export async function runHistorySync(ctx, {
     inserted += extra.inserted;
     matched += extra.matched;
     skipped += extra.skipped;
-    await setState(stateKey, {
+    if (!recentMoves) await setState(stateKey, {
       cursor: new Date(cursor).toISOString(),
       fetched, inserted, matched, skipped,
       running, mode, direction, start: syncStart,

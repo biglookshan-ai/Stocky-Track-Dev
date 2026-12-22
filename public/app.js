@@ -1545,7 +1545,8 @@ function moveRecord(history) {
         <strong>${state==='complete'?'已完成':state==='review'?'待核对':'处理中'}</strong></div>
       <p><strong>${esc(r.route)}</strong> · ${esc(r.actor)} · ${ukTime(r.at)} · #${esc(event_id)}</p>
       ${r.notes?.length ? `<p><strong>本次调仓说明</strong><br>${r.notes.map(esc).join('<br>')}</p>` : ''}
-      ${r.outcome==='queued' ? '<p>等待共用组件的上一笔调仓流水和两仓余额同步，尚未提交补调。请勿手动重复调整。</p>' : ''}
+      ${r.outcome==='queued' && r.waitingHistory ? '<p>正在等待 Shopify 订单及库存流水同步，尚未提交补调。</p>' : ''}
+      ${r.outcome==='queued' && !r.waitingHistory ? '<p>等待共用组件的上一笔调仓流水和两仓余额同步，尚未提交补调。请勿手动重复调整。</p>' : ''}
       ${r.verifiedPriorAdjustments?.length ? '<p>已核实共用组件的前序调整 · '+r.verifiedPriorAdjustments.map(id=>adjustmentLink(id,'#'+id)).join('、')+'</p>' : ''}
       ${r.outcome==='verifying' ? '<p>正在核对 Shopify 调整流水，请勿重复调账。</p>' : ''}
       ${r.verification?.source==='shopifyql' ? `<p>已核实 Shopify 流水 #${esc(r.verification.ledgerEvent)} · ${ukTime(r.verification.occurredAt)}</p>` : ''}

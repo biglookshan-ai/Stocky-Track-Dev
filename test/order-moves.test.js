@@ -2,8 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { planMove, prepareParts, UK, CN } from '../src/move-plan.js';
 import { moveNotice } from '../src/move-notice.js';
-import { processMove, runMoves, moveHistory } from '../src/order-moves.js';
-import { initDb, pool, q } from '../src/db.js';
+import { runHistorySync } from '../src/inventory-history.js';
+import { needsMoveScan, processMove, runMoves, moveHistory } from '../src/order-moves.js';
+import { initDb, pool, q, getState, setState } from '../src/db.js';
 import { manualRows, reconcileMove } from '../src/move-source.js';
 import { applyAdjustment, buildReversalDraft } from '../src/adjustments.js';
 
@@ -1028,6 +1029,115 @@ test('isolated PostgreSQL move lifecycle', { skip: !process.env.MOVE_TEST_SOCKET
     });
   }
   await q("DELETE FROM sync_state WHERE key='order_moves_queue_enabled'");
+
+  await t.test(
+    'new moves only · provisional wake, delayed evidence, verified once through short import',
+    async (testCtx) => {
+      await resetCase();
+      const at = before(0.5);
+      const order = structuredClone(f.order);
+      order.events.nodes[0].createdAt = at;
+      const pending = {
+        ...io,
+        readOrder: async () => order,
+        request: async (...args) => {
+          const response = await io.request(...args);
+          for (const c of response.inventoryAdjustQuantities.inventoryAdjustmentGroup.changes)
+            c.quantityAfterChange = null;
+          return response;
+        },
+      };
+      await q('UPDATE inventory_events SET occurred_at=$1,recorded_at=now() WHERE id=103', [at]);
+      await q('UPDATE inventory_ledger SET occurred_at=$1 WHERE event_id=103', [at]);
+      await q(
+        `INSERT INTO sync_state(key,value,ts) VALUES ('order_moves_queue_enabled','{}',now()-interval '1 hour'),('order_moves_fast_enabled','{}',now())`,
+      );
+      const full = await getState('inventory_history_sync');
+      const scan = { start: before(15), cursor: before(0), running: false };
+      await setState('inventory_move_history', scan);
+      assert.equal(await needsMoveScan(), false);
+      await runMoves(pending);
+      assert.equal(writes, 0);
+      await q("UPDATE sync_state SET ts=now()-interval '1 hour' WHERE key='order_moves_fast_enabled'");
+      await q("UPDATE inventory_events SET reason='other' WHERE id=103");
+      await q("UPDATE inventory_ledger SET attribution='pending' WHERE event_id=103 AND state='available'");
+      assert.equal(await needsMoveScan(), true);
+      await runMoves(pending);
+      assert.equal((await q('SELECT FROM order_moves WHERE event_id=103')).rowCount, 0);
+      await q("UPDATE inventory_ledger SET attribution='shopifyql' WHERE event_id=103");
+      await q("UPDATE inventory_events SET reason='fulfillment_location_changed' WHERE id=103");
+      assert.equal(await needsMoveScan(), true);
+      for (const invalid of [{ running: true }, { start: before(0.1) }, { cursor: at }]) {
+        await setState('inventory_move_history', { ...scan, ...invalid });
+        await runMoves(pending);
+        assert.equal((await q('SELECT FROM order_moves WHERE event_id=103')).rowCount, 0);
+      }
+      await q('UPDATE inventory_events SET reference_document_id=NULL WHERE id=102');
+      await setState('inventory_move_history', scan);
+      await runMoves(pending);
+      const waiting = (await moveHistory(103)).moves[0];
+      assert.equal(waiting.receipt.waitingHistory, true, JSON.stringify(waiting.receipt.issues));
+      assert.equal(writes, 0);
+      assert.equal(sent.length, 0);
+      await q("UPDATE inventory_events SET reference_document_id='42' WHERE id=102");
+      await setState('inventory_move_history', scan);
+      await Promise.all([runMoves(pending), runMoves(pending)]);
+      assert.equal(writes, 1);
+      assert.equal(sent.length, 0);
+      assert.equal((await moveHistory(103)).moves[0].receipt.outcome, 'verifying');
+      const lines = (
+        await q(
+          'SELECT l.*,a.reference_document_uri FROM adjustment_lines l JOIN adjustments a ON a.id=l.adjustment_id',
+        )
+      ).rows;
+      const changes = lines.flatMap((l) =>
+        ['available', 'on_hand'].map((name) => ({
+          item: { id: item(l.item_id) },
+          location: { id: Number(l.location_id) === 1 ? UK : CN },
+          name,
+          delta: l.delta,
+          quantityAfterChange: l.qty_after + (name === 'on_hand' ? 1 : 0),
+        })),
+      );
+      const second = before(0);
+      const rows = changes.map((c, i) => ({
+        second,
+        inventory_adjustment_group_id: '104',
+        inventory_adjustment_id: String(500 + i),
+        inventory_item_id: c.item.id.split('/').pop(),
+        inventory_location_id: c.location.id.split('/').pop(),
+        inventory_state: c.name,
+        inventory_adjustment_change: c.delta,
+        inventory_change_reason: 'correction',
+        inventory_app_id: '400595615745',
+        reference_document_uri: lines[0].reference_document_uri,
+      }));
+      testCtx.mock.method(globalThis, 'fetch', async (_, opts) => {
+        const { query } = JSON.parse(opts.body);
+        return Response.json({
+          data: query.includes('shopifyqlQuery')
+            ? { shopifyqlQuery: { tableData: { rows }, parseErrors: [] } }
+            : { nodes: [{ id: gid('InventoryAdjustmentGroup', 104), changes }] },
+        });
+      });
+      const result = await runHistorySync(io.ctx, { recentMoves: true });
+      assert.equal(result.mode, 'moves');
+      assert.equal(Date.parse(result.cursor) - Date.parse(result.start), 900000);
+      assert.deepEqual(await getState('inventory_history_sync'), full);
+      await runMoves(pending);
+      await runMoves(pending);
+      const done = (await moveHistory(103)).moves[0];
+      assert.equal(done.state, 'complete', JSON.stringify(done.receipt.issues));
+      assert.equal(writes, 1);
+      assert.equal(sent.length, 1);
+      assert.match(sent[0].card.header.title.content, /Completed/);
+      assert.equal(await needsMoveScan(), false);
+      assert.ok(+new Date(done.sent_at) - Date.parse(at) < 120000);
+      await q(
+        "DELETE FROM sync_state WHERE key IN ('order_moves_queue_enabled','order_moves_fast_enabled','inventory_move_history')",
+      );
+    },
+  );
 
   // Each journey starts with a two-unit gift and a kit containing 1 + 2 parts.
   // The fake Shopify endpoint applies exactly the quantities requested. Persist
