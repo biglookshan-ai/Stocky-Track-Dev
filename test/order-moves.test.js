@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { readFile } from 'node:fs/promises';
 import assert from 'node:assert/strict';
 import { planMove, prepareParts, UK, CN } from '../src/move-plan.js';
 import { moveNotice } from '../src/move-notice.js';
@@ -495,6 +496,21 @@ test('isolated PostgreSQL move lifecycle', { skip: !process.env.MOVE_TEST_SOCKET
   assert.equal((await moveHistory('103')).manual.length, 1);
   assert.equal(await processMove(io.ctx, f.event, io), undefined);
   await assert.rejects(() => buildReversalDraft({ adjustmentId: adj }), /双仓/);
+  async function diagnostics() {
+    const sql = await readFile(new URL('../docs/diagnostics/order-moves.sql', import.meta.url), 'utf8');
+    const results = await pool.query(sql);
+    assert.equal(results.at(-1).command, 'ROLLBACK');
+    return results.find((r) => r.command === 'SELECT').rows.map((r) => r.json_build_object);
+  }
+  await t.test('on-demand log reports an older slow move without customer or receipt fields', async () => {
+    const rows = await diagnostics();
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].order, '#CGP900000');
+    assert.equal(rows[0].completed_in_120s, false);
+    assert.equal(rows[0].notification, 'accepted');
+    assert.ok(rows[0].seconds.move_to_notification >= 300);
+    assert.doesNotMatch(JSON.stringify(rows), /Manager|receipt|sku|lines|staff|webhook/i);
+  });
   await t.test('manual entries take precedence over an automatic adjustment', async () => {
     assert.deepEqual(
       (await manualRows(pool, hist.moves[0].receipt)).map((a) => a.display_number),
@@ -644,6 +660,10 @@ test('isolated PostgreSQL move lifecycle', { skip: !process.env.MOVE_TEST_SOCKET
           assert.equal(await reconcileMove(client, 103, { correction }), 'verified');
           await client.query('COMMIT');
           assert.equal(await reconcileMove(client, 103, { correction }), 'skip');
+          const [log] = await diagnostics();
+          assert.equal(log.revised_or_out_of_sequence, true);
+          assert.equal(log.completed_in_120s, null);
+          assert.equal(log.seconds.move_to_notification, null);
         } finally {
           client.release();
         }
@@ -1067,6 +1087,10 @@ test('isolated PostgreSQL move lifecycle', { skip: !process.env.MOVE_TEST_SOCKET
       await q("UPDATE inventory_ledger SET attribution='shopifyql' WHERE event_id=103");
       await q("UPDATE inventory_events SET reason='fulfillment_location_changed' WHERE id=103");
       assert.equal(await needsMoveScan(), true);
+      const [unclaimed] = await diagnostics();
+      assert.equal(unclaimed.state, 'unclaimed');
+      assert.equal(unclaimed.completed_in_120s, null);
+      assert.equal(unclaimed.seconds.worker_wait, null);
       for (const invalid of [{ running: true }, { start: before(0.1) }, { cursor: at }]) {
         await setState('inventory_move_history', { ...scan, ...invalid });
         await runMoves(pending);
@@ -1133,6 +1157,11 @@ test('isolated PostgreSQL move lifecycle', { skip: !process.env.MOVE_TEST_SOCKET
       assert.match(sent[0].card.header.title.content, /Completed/);
       assert.equal(await needsMoveScan(), false);
       assert.ok(+new Date(done.sent_at) - Date.parse(at) < 120000);
+      const [log] = await diagnostics();
+      assert.equal(log.fast_policy, true);
+      assert.equal(log.completed_in_120s, true);
+      assert.equal(log.verification, 'shopifyql');
+      assert.ok(log.seconds.move_to_notification >= 30 && log.seconds.move_to_notification < 120);
       await q(
         "DELETE FROM sync_state WHERE key IN ('order_moves_queue_enabled','order_moves_fast_enabled','inventory_move_history')",
       );
