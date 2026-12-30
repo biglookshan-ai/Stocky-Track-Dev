@@ -185,6 +185,77 @@ test('moving one gift only shows the whole order and does not move the kit', () 
   assert.match(card.header.title.content, /Warehouse move/);
   assert.match(JSON.stringify(card), /No Stock Track adjustment required/);
 });
+function editedGift() {
+  const f = fixture();
+  f.event.edited_moves = true;
+  const at = before(5.25);
+  for (const a of f.audit.filter((a) => a.item === item(1) && a.event === '101')) {
+    Object.assign(a, { event: '105', at, app: '1830279', reason: 'order_edited' });
+  }
+  return f;
+}
+test('verified post-purchase addition leaves exactly the two component pairs', () => {
+  const f = editedGift();
+  const result = plan(f);
+  assert.deepEqual(result.r.issues, []);
+  assert.deepEqual(result.r.addedSkus, ['P1']);
+  assert.deepEqual(result.changes, plan(fixture()).changes);
+  assert.match(JSON.stringify(moveNotice(result.r, { shop })), /Added items verified/);
+});
+for (const [label, invalidate] of Object.entries({
+  'before activation': (f) => delete f.event.edited_moves,
+  'missing IDs on kit move': (f) => (f.args.moved_line_item_ids = []),
+  'edited kit': (f) => {
+    for (const a of f.audit.filter((x) => x.event === '101')) a.reason = 'order_edited';
+  },
+  'another app': (f) => (f.audit[0].app = 'unknown'),
+  'changed SKU used twice': (f) => (f.lines[0].sku = f.lines[1].sku),
+  'edited component': (f) => (f.parts[0].sku = f.lines[0].sku),
+  'partial edit': (f) => (f.audit[0].delta = -1),
+  'missing commitment': (f) => {
+    f.audit = f.audit.filter((a) => a.event !== '105' || a.state !== 'committed');
+  },
+  'same item originally purchased': (f) => f.audit.push({ ...f.audit[0], event: '101', reason: 'purchase' }),
+  'released units': (f) => f.audit.filter((a) => a.event === '105').forEach((a) => (a.delta *= -1)),
+  'wrong origin': (f) => f.audit.filter((a) => a.event === '105').forEach((a) => (a.loc = CN)),
+  'later edit': (f) => f.audit.filter((a) => a.event === '105').forEach((a) => (a.at = before(4))),
+  'other change': (f) => f.audit.push({ ...f.audit[0], event: '107', reason: 'order_cancelled' }),
+  'unverified source': (f) => (f.audit[0].attribution = 'pending'),
+  'bad count after edit': (f) => (f.audit.find((a) => a.event === '105' && a.state === 'committed').after = 0),
+  'missing variant': (f) => (f.audit[0].variant = variant(3)),
+})) {
+  test('no new adjustment for edited orders · ' + label, () => {
+    const f = editedGift();
+    invalidate(f);
+    const { r, changes } = plan(f);
+    assert.ok(r.issues.length);
+    assert.deepEqual(changes, []);
+  });
+}
+test('empty timeline IDs explain only a fully matched add-on, never an ambiguous transfer', () => {
+  const f = editedGift();
+  f.audit = f.audit.filter((x) => x.event !== '103' || x.item === item(1));
+  Object.assign(f.args, {
+    moved_line_item_ids: [],
+    total_quantity: 2,
+    list_item_content: [{ sku: 'P1', quantity: 2 }],
+  });
+  const { r, changes } = plan(f);
+  assert.deepEqual(r.issues, []);
+  assert.equal(r.separateOnly, true);
+  assert.deepEqual(changes, []);
+  assert.match(JSON.stringify(moveNotice(r, { shop })), /Only the added items moved/);
+  for (const bad of [
+    { sku: 'P2', quantity: 2 },
+    { sku: 'P1', quantity: 1 },
+  ]) {
+    f.args.list_item_content = [bad];
+    assert.ok(plan(f).r.issues.length);
+  }
+  f.args.list_item_content = [{ sku: 'P1', quantity: 2 }];
+  f.args.moved_line_item_ids = [2];
+  assert.ok(plan(f).r.issues.length);
+});
 test('two seconds of audit rounding tolerated with identical item IDs, quantities and locations', () => {
   const f = fixture();
   f.order.events.nodes[0].createdAt = new Date(+new Date(f.event.occurred_at) + 2000);
@@ -1315,6 +1386,65 @@ test('isolated PostgreSQL move lifecycle', { skip: !process.env.MOVE_TEST_SOCKET
     return { order, variants, requests, client, move, levelSummary };
   }
 
+  async function addedGiftJourney(active = true) {
+    const j = await journey();
+    await q(
+      "INSERT INTO sync_state(key,value,ts) VALUES('order_moves_edits_enabled','{}',$1) ON CONFLICT(key) DO UPDATE SET ts=excluded.ts",
+      [before(active ? 60 : 1)],
+    );
+    await q(
+      `INSERT INTO inventory_events(id,shopify_group_gid,occurred_at,reason,app_shopify_id,
+      reference_document_type,reference_document_id,recorded_at) VALUES
+      (4999,'gid://shopify/InventoryAdjustmentGroup/4999',$1,'order_edited','1830279','Order','42',$1)`,
+      [before(43)],
+    );
+    await q('UPDATE inventory_ledger SET event_id=4999,occurred_at=$1 WHERE event_id=101 AND item_id=1', [
+      before(43),
+    ]);
+    return j;
+  }
+  await t.test('no retroactive edit permissions for a delayed old move', async () => {
+    const j = await addedGiftJourney(false);
+    assert.equal((await j.move(UK)).state, 'review');
+    assert.equal(j.requests.length, 0);
+  });
+  await t.test('add-on plus kit moves once and can return without extra deductions', async () => {
+    const j = await addedGiftJourney();
+    const initial = j.levelSummary();
+    for (const from of [UK, CN]) {
+      const result = await j.move(from);
+      assert.deepEqual(result.receipt.issues, []);
+      assert.equal(result.state, 'complete');
+      assert.equal(j.requests.at(-1).changes.length, 4);
+    }
+    assert.equal(j.requests.length, 2);
+    assert.deepEqual(j.levelSummary(), initial);
+  });
+  for (const manualItem of [null, 1, 3]) {
+    await t.test('add-on only without IDs and manual adjustment on item ' + manualItem, async () => {
+      const j = await addedGiftJourney();
+      if (manualItem) {
+        await q(
+          "INSERT INTO adjustments(number,display_number,notes,status) VALUES(88,'A0088','#CGP900000','applied')",
+        );
+        await q(
+          'INSERT INTO adjustment_lines(adjustment_id,item_id,location_id,delta) SELECT id,$1,2,-1 FROM adjustments WHERE number=88',
+          [manualItem],
+        );
+      }
+      await j.move(UK, { kit: 0, run: false });
+      j.order.events.nodes[0].arguments[0].moved_line_item_ids = [];
+      await runMoves(j.client);
+      await runMoves(j.client);
+      assert.equal(j.requests.length, 0);
+      assert.equal(sent.length, 1);
+      const card = JSON.stringify(sent[0].card);
+      assert.match(card, /Only the added items moved/);
+      assert.match(card, manualItem === 1 ? /possible duplicate deduction/ : /Completed/);
+      if (manualItem) assert.match(card, /A0088/);
+    });
+  }
+  await q("DELETE FROM sync_state WHERE key='order_moves_edits_enabled'");
   async function setPart(j, idx, warehouse, available, onHand = available) {
     const level = j.variants[idx].inventoryItem[warehouse === UK ? 'uk' : 'cn'];
     level.quantities[0].quantity = available;

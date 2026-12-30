@@ -83,7 +83,7 @@ export async function manualRows(client, r) {
   return (
     await client.query(
       `SELECT a.id,a.status,a.display_number,a.applied_at,a.notes,
-    i.sku,i.barcode,loc.name,al.qty_before,al.delta,al.qty_after,
+    i.sku,i.barcode,i.shopify_inventory_item_gid AS item,loc.name,al.qty_before,al.delta,al.qty_after,
     COALESCE((SELECT display_name_snapshot FROM adjustment_participants
       WHERE adjustment_id=a.id AND role='recorded_by' LIMIT 1),s.display_name) actor
     FROM adjustments a JOIN adjustment_lines al ON al.adjustment_id=a.id

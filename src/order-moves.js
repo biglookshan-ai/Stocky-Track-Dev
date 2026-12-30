@@ -23,6 +23,8 @@ const eligible = `
   SELECT e.id, e.shopify_group_gid, e.occurred_at, e.reference_document_id order_id, e.staff_name,e.app_name,
     EXISTS (SELECT 1 FROM sync_state WHERE key='order_moves_queue_enabled'
       AND e.occurred_at > ts) AS queue_enabled,
+    EXISTS (SELECT 1 FROM sync_state WHERE key='order_moves_edits_enabled'
+      AND e.occurred_at > ts) AS edited_moves,
     queued.receipt->>'queuedAt' AS queued_at,
     fast.key IS NOT NULL AND e.occurred_at > now()-interval '110 seconds' AS early,
     EXISTS (SELECT 1 FROM sync_state WHERE key='order_moves_bidirectional_enabled'
@@ -242,7 +244,13 @@ export async function processMove(ctx, event, io = {}) {
     if (/^#CGP\d+$/.test(r.orderName)) {
       const manual = await manualRows(pool, r);
       if (parts.length || r.issues.length) addManualReferences(r, manual);
-      else if (manual.length)
+      else if (
+        r.addedSkus?.length &&
+        manual.some((a) => !a.item || r.lines.some((l) => l.moved && l.item === a.item))
+      ) {
+        r.adjustments = [...new Set(manual.map((a) => a.display_number + ' (' + a.status + ')'))];
+        issue(r, '追加商品已有人工调整，请检查是否重复扣减');
+      } else if (manual.length)
         r.notes.push(
           '关联人工调整 · ' +
             [...new Set(manual.map((a) => a.display_number))].join('、') +
@@ -573,6 +581,9 @@ export async function startMoves() {
   );
   await q(
     "INSERT INTO sync_state(key,value,ts) VALUES ('order_moves_fast_enabled','{}',now()) ON CONFLICT DO NOTHING",
+  );
+  await q(
+    "INSERT INTO sync_state(key,value,ts) VALUES ('order_moves_edits_enabled','{}',now()) ON CONFLICT DO NOTHING",
   );
   const run = moveScheduler();
   const tick = () => run().catch((e) => console.error('[order-move] scheduler', e.code || 'unavailable'));

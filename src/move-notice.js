@@ -72,6 +72,8 @@ const reasons = {
   '订单履约状态异常，需核对未发数量': 'Check the fulfilment status and remaining quantities.',
   '订单商品或数量已修改，请核对原始扣减': 'The order was edited. Check the original deductions.',
   本单还有其他库存操作: 'Other stock changes are linked to the order.',
+  '追加商品已有人工调整，请检查是否重复扣减':
+    'Shopify moved the added items. Check the linked manual adjustment for a possible duplicate deduction.',
   '未核实另售组件的 Shopify 原始占用': 'The original allocation of the separate item is unconfirmed.',
   套装原始订单占用不匹配: 'The original kit allocation does not match.',
   发现清单以外的套装组件流水: 'There are extra kit component entries.',
@@ -112,6 +114,9 @@ const sourceNames = {
 };
 function englishNotes(r) {
   const notes = [];
+  if (r.addedSkus?.length)
+    notes.push('Added items verified against both warehouses · ' + r.addedSkus.join(', '));
+  if (r.separateOnly) notes.push('Only the added items moved. No kit components needed adjustment.');
   for (const line of r.lines) {
     const label = line.sku || 'line ' + line.no;
     if (line.rows)

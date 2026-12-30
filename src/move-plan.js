@@ -3,6 +3,7 @@
 export const UK = 'gid://shopify/Location/43451853';
 export const CN = 'gid://shopify/Location/37034445';
 const legacyApp = '1215218';
+const shopifyWeb = '1830279';
 const variant = (id) => 'gid://shopify/ProductVariant/' + id;
 const list = (raw) => {
   if (raw == null) return [];
@@ -86,13 +87,13 @@ function orderGroups(products, fail) {
   return groups;
 }
 
-function matchesTimeline(t, groups, items) {
+function matchesTimeline(t, groups, items, separateOnly = false) {
   const ids = t.moved_line_item_ids,
     entries = t.list_item_content;
   if (
     !Array.isArray(ids) ||
     !Array.isArray(entries) ||
-    !ids.length ||
+    (!ids.length && !separateOnly) ||
     !entries.length ||
     ids.some((id) => !Number.isSafeInteger(Number(id)) || !/^[1-9]\d*$/.test(String(id)))
   )
@@ -103,7 +104,7 @@ function matchesTimeline(t, groups, items) {
     used = 0;
   for (const line of items) {
     const group = groups.find((g) => g.rows[0].no === line.no);
-    const rows = group.rows.filter((x) => selected.has(x.id));
+    const rows = separateOnly ? group.rows : group.rows.filter((x) => selected.has(x.id));
     const quantities = entries
       .filter((x) => x.sku === line.sku)
       .map((x) => x.quantity)
@@ -125,7 +126,7 @@ function matchesTimeline(t, groups, items) {
     used += quantities.length;
     if (group.rows.length > 1) line.selected = rows.map((x) => x.no);
   }
-  return matched === ids.length && used === entries.length;
+  return (separateOnly ? matched === items.length : matched === ids.length) && used === entries.length;
 }
 
 // If a move is posted in several legs, require a complete, contiguous chain
@@ -207,6 +208,83 @@ function purchaseLocation(line, purchased, at) {
   )
     return;
   return loc;
+}
+
+// A separate line added after checkout has its own commitment. Prove the
+// addition and its first full transfer independently. Never treat an edited
+// parent, a recipe component, a removal or a quantity change as an add-on.
+function independentAdditions(r, order, groups, audit, parents, parts) {
+  const edits = audit.filter((a) => a.reason === 'order_edited');
+  if (!edits.length) return null;
+  const added = new Set();
+  for (const item of new Set(edits.map((a) => a.item))) {
+    const group = groups.find((g) => g.p.variant?.inventoryItem?.id === item);
+    if (!item || !group || group.rows.length !== 1) return null;
+    const { p } = group;
+    const line = r.lines.find((l) => l.no === group.rows[0].no);
+    if (
+      !line?.sku ||
+      !line.variantId ||
+      !p.variant.inventoryItem.tracked ||
+      !p.requiresShipping ||
+      line.qty !== p.currentQuantity ||
+      line.qty !== p.unfulfilledQuantity ||
+      parents.has(line.no) ||
+      parts.has(line.variantId) ||
+      r.lines.some((l) => l !== line && (l.sku === line.sku || l.variantId === line.variantId))
+    )
+      return null;
+    const rows = audit.filter((a) => a.item === item || a.variant === line.variantId);
+    const pair = rows.filter((a) => a.reason === 'order_edited');
+    if (
+      pair.length !== 2 ||
+      rows.some(
+        (a) =>
+          a.item !== item ||
+          a.variant !== line.variantId ||
+          !['order_edited', 'fulfillment_location_changed'].includes(a.reason),
+      ) ||
+      pair.some(
+        (a) =>
+          a.app !== shopifyWeb ||
+          !Number.isSafeInteger(a.after) ||
+          (a.state === 'committed' && a.after < line.qty) ||
+          ms(a.at) !== ms(pair[0].at) ||
+          !(ms(a.at) >= ms(order.createdAt)),
+      ) ||
+      audit.some((a) => a.event === pair[0].event && a.reason !== 'order_edited')
+    )
+      return null;
+    const transfers = rows
+      .filter((a) => a.reason === 'fulfillment_location_changed')
+      .sort((a, b) => ms(a.at) - ms(b.at));
+    const first = transfers[0];
+    if (
+      !first ||
+      !(ms(first.at) <= ms(r.at)) ||
+      !audit.some((a) => a.reason === 'purchase' && ms(a.at) < ms(pair[0].at))
+    )
+      return null;
+    const origin = purchaseLocation(line, pair, first.at);
+    if (!origin) return null;
+    let from = origin;
+    let previous = ms(pair[0].at);
+    for (const event of new Set(transfers.map((a) => a.event))) {
+      const batch = transfers.filter((a) => a.event === event);
+      const to = from === UK ? CN : UK;
+      if (
+        !event ||
+        !(ms(batch[0].at) > previous) ||
+        batch.some((a) => ms(a.at) !== ms(batch[0].at)) ||
+        pairedMove(batch, from, to, line, 1)?.[0].delta !== line.qty
+      )
+        return null;
+      previous = ms(batch[0].at);
+      from = to;
+    }
+    added.add(line);
+  }
+  return added;
 }
 
 // Check the original component debit independently of any ordinary purchase.
@@ -401,18 +479,48 @@ function describeMove(event, order, audit) {
   const matches = events.filter((x) => Math.abs(ms(x.createdAt) - ms(r.at)) <= 2000);
   const timeline = matches[0]?.arguments?.[0];
   const items = r.lines.filter((x) => !x.part && x.moved);
+  const parts = r.lines.filter((x) => x.part && x.moved);
+  const added =
+    event.edited_moves === true && !r.issues.length
+      ? independentAdditions(r, order, groups, audit, parents, components)
+      : null;
+  // Some Shopify timeline entries omit IDs on a separate add-on move.
+  // This fallback only explains an already posted, read-only move. It can
+  // never authorise a component adjustment, even in a reconstructed step.
+  const separateOnly =
+    !!added &&
+    !parts.length &&
+    items.length > 0 &&
+    audit.every(
+      (a) =>
+        a.app === legacyApp ||
+        ['purchase', 'fulfillment_location_changed', 'order_edited'].includes(a.reason),
+    ) &&
+    items.every((l) => added.has(l)) &&
+    Array.isArray(timeline?.moved_line_item_ids) &&
+    !timeline.moved_line_item_ids.length &&
+    !order.cancelledAt &&
+    order.displayFulfillmentStatus === 'UNFULFILLED';
   if (
     matches.length !== 1 ||
     !timeline ||
     'gid://shopify/Location/' + timeline.origin_location_id !== from ||
     'gid://shopify/Location/' + timeline.destination_location_id !== to ||
     timeline.total_quantity !== items.reduce((n, x) => n + x.moved, 0) ||
-    !matchesTimeline(timeline, groups, items)
+    !matchesTimeline(timeline, groups, items, separateOnly)
   )
     fail('订单时间线与调仓流水不唯一或不一致');
   if (recipes.some((x) => !products.some((p) => p.variant?.id === variant(x?.bundle_variant_id))))
     fail('原套装不在当前订单中');
   r.notes = [];
+  if (added && !r.issues.length) {
+    r.addedSkus = items.filter((l) => added.has(l)).map((l) => l.sku);
+    if (r.addedSkus.length) r.notes.push('已核对追加商品 · ' + r.addedSkus.join('、'));
+    if (separateOnly) {
+      r.separateOnly = true;
+      r.notes.push('仅移动追加商品，按双仓流水核对，未调整套装组件');
+    }
+  }
   for (const line of r.lines) {
     const label = line.sku || '第 ' + line.no + ' 行';
     if (line.rows) {
@@ -449,7 +557,6 @@ function describeMove(event, order, audit) {
       );
     }
   }
-  const parts = r.lines.filter((x) => x.part && x.moved);
   const debits = audit.filter((a) => a.app === legacyApp);
   if (debits.length && !recipes.length) fail('有套装扣减，缺少原订单组件表');
   if (!parts.length) {
@@ -491,7 +598,12 @@ function describeMove(event, order, audit) {
   )
     fail('订单商品或数量已修改，请核对原始扣减');
   if (
-    audit.some((a) => !['purchase', 'fulfillment_location_changed'].includes(a.reason) && a.app !== legacyApp)
+    audit.some(
+      (a) =>
+        !['purchase', 'fulfillment_location_changed'].includes(a.reason) &&
+        a.app !== legacyApp &&
+        !(added && a.reason === 'order_edited'),
+    )
   )
     fail('本单还有其他库存操作');
   // The initial location comes from both the parent's commitment and the
@@ -536,6 +648,7 @@ function confirmedMove(step, saved, nextAt) {
   const receipt = saved.receipt;
   if (
     step.issues.length ||
+    step.separateOnly ||
     saved.state !== 'complete' ||
     !saved.finished_at ||
     receipt.issues?.length !== 0 ||
